@@ -149,6 +149,8 @@ func TestMenuNodeMutationsCancelWithoutSideEffects(t *testing.T) {
 	}{
 		{"selection cancel", "2\n1\n\n", (*App).menuUseNode},
 		{"selection EOF", "2\n1\ny", (*App).menuUseNode},
+		{"auto cancel before probes", "q\n", (*App).menuAutoNode},
+		{"auto EOF before probes", "1", (*App).menuAutoNode},
 		{"delete defaults no", "1\n\n", (*App).menuRemoveNode},
 		{"delete EOF", "1\ny", (*App).menuRemoveNode},
 		{"delete q", "1\nq\n", (*App).menuRemoveNode},
@@ -197,6 +199,7 @@ func TestMenuNodeConfirmationRejectsConcurrentStateChange(t *testing.T) {
 		run                  func(*App, *Store) error
 	}{
 		{"use", "2\n1\n", "y\n", (*App).menuUseNode},
+		{"follow", "4\n", "y\n", (*App).menuFollowNode},
 		{"delete", "1\n", "y\n", (*App).menuRemoveNode},
 		{"delete all", "", "y\n", (*App).menuRemoveAllNodes},
 		{"rename", "1\n", "changed\n", (*App).menuRenameNode},
@@ -204,6 +207,12 @@ func TestMenuNodeConfirmationRejectsConcurrentStateChange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, before, calls := nodeMenuFixture(t, false)
+			if tc.name == "follow" {
+				before.SceneNodes[SceneGlobal] = "backup"
+				if err := a.saveStore(before); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var concurrent *Store
 			old := stdinReader
 			t.Cleanup(func() { stdinReader = old })

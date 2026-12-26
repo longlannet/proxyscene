@@ -27,8 +27,9 @@ func (a *App) nodeMenu() error {
 		fmt.Println("6. 修改节点备注")
 		fmt.Println("7. 删除单个节点")
 		fmt.Println("8. 删除全部节点")
+		fmt.Println("9. 恢复跟随默认节点")
 		fmt.Println("0. 返回")
-		choice, err := menuInput("请输入选项 [0-8]，q 返回: ")
+		choice, err := menuInput("请输入选项 [0-9]，q 返回: ")
 		if errors.Is(err, errMenuCancelled) || choice == "0" {
 			return nil
 		}
@@ -43,7 +44,11 @@ func (a *App) nodeMenu() error {
 		case "3":
 			err = a.menuAddNode(st)
 		case "4":
-			err = a.speedTestWithLock()
+			var scope string
+			scope, err = menuPickNodeScope(true)
+			if err == nil {
+				err = a.speedTestWithLock(scope)
+			}
 		case "5":
 			err = a.menuAutoNode(st)
 		case "6":
@@ -52,8 +57,10 @@ func (a *App) nodeMenu() error {
 			err = a.menuRemoveNode(st)
 		case "8":
 			err = a.menuRemoveAllNodes(st)
+		case "9":
+			err = a.menuFollowNode(st)
 		default:
-			fmt.Println("无效选项，请输入 0-8。")
+			fmt.Println("无效选项，请输入 0-9。")
 		}
 		if err := reportMenuAction(err); err != nil {
 			return err
@@ -104,26 +111,9 @@ func printMenuNodes(st *Store) {
 		fmt.Println("节点列表为空；请选择“添加节点”，或在订阅管理中导入订阅。")
 		return
 	}
+	labels := nodeUsage(st)
 	for i, n := range st.Nodes {
-		usage := []string{}
-		if st.DefaultNodeID == n.ID {
-			usage = append(usage, "默认")
-		}
-		for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
-			if st.selectedNodeID(scene) != n.ID {
-				continue
-			}
-			kind := "单独指定"
-			if st.SceneNodes[scene] == "" {
-				kind = "跟随默认"
-			}
-			usage = append(usage, menuSceneName(scene)+"（"+kind+"）")
-		}
-		if n.SubscriptionManaged && len(n.SubscriptionIDs) == 0 {
-			usage = append(usage, "订阅已移除，下次更新替换")
-		} else if !n.SubscriptionManaged {
-			usage = append(usage, "手动/旧版，订阅不自动清理")
-		}
+		usage := labels[n.ID]
 		if len(usage) == 0 {
 			usage = append(usage, "备用")
 		}
@@ -143,8 +133,13 @@ func menuPickNode(st *Store) (string, error) {
 	return menuResolveNode(st, selector)
 }
 
-func menuPickNodeScope() (string, error) {
-	fmt.Println("使用范围：1. 默认  2. 全局  3. 开发  4. Telegram  5. 全部  0. 取消")
+func menuPickNodeScope(testOnly bool) (string, error) {
+	if testOnly {
+		fmt.Println("仅测试所选范围的连通性和延迟，保留当前节点。")
+	} else {
+		fmt.Println("选「默认」会保留单独指定的节点。选「全部」会让所有场景跟随新的默认节点。")
+	}
+	fmt.Println("1. 默认  2. 全局  3. 开发  4. Telegram  5. 全部  0. 取消")
 	choice, err := menuInput("请选择范围 [1-5]（q 取消）: ")
 	if err != nil {
 		return "", err
@@ -188,10 +183,17 @@ func printMenuNodeChanges(before, after *Store) {
 		} else if after.SceneEnabled[scene] {
 			state = "开启"
 		}
-		fmt.Printf("%s：%s → %s（%s，%s）\n", menuSceneName(scene), menuNodeLabel(before, oldID), menuNodeLabel(after, nextID), kind, state)
+		if oldID == nextID {
+			fmt.Printf("%s 保留 %s（%s，%s）\n", menuSceneName(scene), menuNodeLabel(after, nextID), kind, state)
+		} else {
+			fmt.Printf("%s：%s → %s（%s，%s）\n", menuSceneName(scene), menuNodeLabel(before, oldID), menuNodeLabel(after, nextID), kind, state)
+		}
 	}
 	if !changed {
 		fmt.Println("各场景选用节点与开关不变。")
+		if before.DefaultNodeID != after.DefaultNodeID && len(after.SceneNodes) != 0 {
+			fmt.Println("单独指定的场景保留原节点。可用 proxyscene node follow all 让全部场景跟随默认节点。")
+		}
 	}
 }
 
@@ -233,11 +235,51 @@ func (a *App) menuUseNode(st *Store) error {
 	if err != nil {
 		return err
 	}
-	scope, err := menuPickNodeScope()
+	scope, err := menuPickNodeScope(false)
 	if err != nil {
 		return err
 	}
 	return a.menuConfirmUseNode(st, id, scope, nil)
+}
+
+func (a *App) menuFollowNode(st *Store) error {
+	if len(st.SceneNodes) == 0 {
+		fmt.Println("全部场景已跟随默认节点。")
+		return nil
+	}
+	fmt.Println("以后更改默认节点时，所选场景将一起切换。")
+	fmt.Println("1. 全局  2. 开发  3. Telegram  4. 全部  0. 取消")
+	choice, err := menuInput("请选择范围 [1-4]（q 取消）: ")
+	if err != nil {
+		return err
+	}
+	if choice == "0" {
+		return errMenuCancelled
+	}
+	scope := map[string]string{"1": "global", "2": "dev", "3": "telegram", "4": "all"}[choice]
+	if scope == "" {
+		return fmt.Errorf("无效范围，请重新选择")
+	}
+	if !hasNodeBinding(st, scope) {
+		fmt.Println("所选场景已跟随默认节点。")
+		return nil
+	}
+	preview := cloneStore(st)
+	mutate := followDefaultNode(scope)
+	if err := mutate(preview); err != nil {
+		return err
+	}
+	printMenuNodeChanges(st, preview)
+	ok, err := menuConfirm("确认恢复跟随默认节点？")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errMenuCancelled
+	}
+	return a.withMenuNodeSnapshot(st, func(current *Store) error {
+		return a.commitNodeStoreMutation(current, mutate)
+	})
 }
 
 func (a *App) menuAddNode(st *Store) error {
@@ -359,8 +401,12 @@ func (a *App) menuAutoNode(st *Store) error {
 	if len(st.Nodes) == 0 {
 		return fmt.Errorf("没有可测试节点，请先添加节点或导入订阅")
 	}
-	fmt.Println("正在通过各节点请求 HTTPS，检查代理连通性并测量请求延迟；这不是带宽测试。")
-	results, err := a.runSpeedTests(st.Nodes)
+	scope, err := menuPickNodeScope(false)
+	if err != nil {
+		return err
+	}
+	fmt.Println("正在通过各节点请求 HTTPS，检查代理连通性并测量请求延迟。")
+	results, err := a.runSpeedTests(st.Nodes, scope)
 	printSpeedResults(st.Nodes, results)
 	if err != nil {
 		return err
@@ -371,9 +417,5 @@ func (a *App) menuAutoNode(st *Store) error {
 		return fmt.Errorf("没有通过代理请求测试的节点")
 	}
 	fmt.Printf("本次代理请求延迟最低的节点：%s\n", menuNodeLabel(st, id))
-	scope, err := menuPickNodeScope()
-	if err != nil {
-		return err
-	}
 	return a.menuConfirmUseNode(st, id, scope, results)
 }

@@ -48,6 +48,8 @@ func (a *App) Run(args []string) (err error) {
 		return a.updateCommand(args[1:])
 	case "test":
 		return a.testProxy()
+	case "failover":
+		return a.failoverCommand(args[1:])
 	case "boot-restore":
 		return a.bootRestore()
 	case "recover":
@@ -88,9 +90,12 @@ func (a *App) help() {
 	fmt.Println("  proxyscene node rename '节点ID' '新备注'")
 	fmt.Println("  proxyscene node remove '节点ID'      删除节点（别名：delete）")
 	fmt.Println("  proxyscene node remove --all         删除全部节点并关闭依赖节点的代理（保留订阅和已选的 TG 直连）")
-	fmt.Println("  proxyscene node test               通过各节点请求 HTTPS，检测连通性和延迟")
+	fmt.Println("  proxyscene node test [范围]         按场景测试节点，默认 Google，开发 GitHub 和 npm，电报 Telegram API")
+	fmt.Println("  proxyscene node follow global|dev|telegram|all   恢复跟随默认节点")
+	fmt.Println("  proxyscene failover on|off|status|check   默认节点故障切换，默认关闭，check 立即执行一轮")
 	fmt.Println("  proxyscene node auto [范围]         按代理请求延迟自动选用可用节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
 	fmt.Println("  proxyscene node use '节点ID' [范围] 使用指定节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
+	fmt.Println("  use 和 auto 的 all 会清除所有单独绑定，default 保留单独绑定")
 	fmt.Println("  proxyscene test                    通过全局代理测试连通性")
 	fmt.Println("  proxyscene status                  查看状态")
 	fmt.Println("  proxyscene update --check           检查程序新版本和更新说明")
@@ -378,6 +383,9 @@ func (a *App) uninstall() error {
 // uninstallWithStore 在调用方持有 Store 锁期间完成整个卸载事务，避免各场景分别
 // 加锁留下可被并发开启命令插入的窗口。
 func (a *App) uninstallWithStore(st *Store) error {
+	if err := a.disableFailover(); err != nil {
+		return fmt.Errorf("清理故障切换计时器失败：%w", err)
+	}
 	if err := disableScenesForUninstall(st, func(st *Store, scene Scene, enabled bool) error {
 		if scene == SceneTelegram {
 			return a.setTelegramWithStore(st, false, false)

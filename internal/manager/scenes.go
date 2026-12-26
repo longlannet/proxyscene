@@ -65,9 +65,14 @@ func (a *App) setSceneWithStore(st *Store, scene Scene, enabled bool) error {
 
 func (a *App) printSceneChange(scene Scene, enabled bool) {
 	fmt.Printf("%s：%s\n", sceneName(scene), onOff(enabled))
-	if scene == SceneGlobal && enabled {
-		fmt.Println("提示：当前已打开的 shell 不会自动继承新的代理环境变量。")
-		fmt.Println("如需当前 shell 立即生效，请执行：source /etc/profile.d/proxyscene-global-proxy.sh")
+	if scene != SceneGlobal {
+		return
+	}
+	if enabled {
+		fmt.Println("重新登录后，全局代理和本机绕过规则生效。要在当前终端立即生效，请执行")
+		fmt.Println(". /etc/profile.d/proxyscene-global-proxy.sh")
+	} else {
+		fmt.Println("已打开的终端仍保留原有代理环境变量，请重新登录，避免继续使用已关闭的代理端口。")
 	}
 }
 

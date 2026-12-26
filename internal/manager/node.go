@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -1211,6 +1212,17 @@ func (a *App) commitNodeStoreMutation(st *Store, mutate func(*Store) error) erro
 	return a.commitStoreMutation(st, mutate, storeRuntimeSyncXray)
 }
 
+// The CLI reports the actual result only after both the store and runtime
+// commit. Changing a default need not move any of the current proxy routes.
+func (a *App) commitNodeSelection(st *Store, mutate func(*Store) error) error {
+	before := cloneStore(st)
+	if err := a.commitNodeStoreMutation(st, mutate); err != nil {
+		return err
+	}
+	printMenuNodeChanges(before, st)
+	return nil
+}
+
 func wrapRollbackError(action string, err error) error {
 	if err == nil {
 		return nil
@@ -1270,10 +1282,27 @@ func (a *App) nodeCommand(args []string) error {
 			return err
 		}
 		return a.importSubscriptionWithLock(sub)
-	case "test":
-		return a.speedTestWithLock()
-	case "auto":
-		return a.autoSelectWithLock(firstNonEmpty(arg(args, 1), "default"))
+	case "test", "auto":
+		if len(args) > 2 {
+			return fmt.Errorf("用法：node %s [default|global|dev|telegram|all]", args[0])
+		}
+		scope := firstNonEmpty(normalizeScope(arg(args, 1)), "default")
+		if args[0] == "test" {
+			return a.speedTestWithLock(scope)
+		}
+		return a.autoSelectWithLock(scope)
+	case "follow":
+		scope := normalizeScope(arg(args, 1))
+		if len(args) != 2 || scope != "all" && !knownScene(Scene(scope)) {
+			return fmt.Errorf("用法：node follow <global|dev|telegram|all>")
+		}
+		return a.withLockedStoreRoot(func(st *Store) error {
+			if !hasNodeBinding(st, scope) {
+				fmt.Println("所选场景已跟随默认节点。")
+				return nil
+			}
+			return a.commitNodeSelection(st, followDefaultNode(scope))
+		})
 	}
 	return a.withStoreLock(func() error {
 		st, err := a.loadStore()
@@ -1292,9 +1321,12 @@ func (a *App) nodeCommand(args []string) error {
 		case "rename":
 			return a.renameNode(st, arg(args, 1), arg(args, 2))
 		case "use":
+			if len(args) < 2 || len(args) > 3 {
+				return fmt.Errorf("用法：node use <节点ID> [default|global|dev|telegram|all]")
+			}
 			id := arg(args, 1)
 			scope := firstNonEmpty(arg(args, 2), "default")
-			return a.commitNodeStoreMutation(st, func(candidate *Store) error {
+			return a.commitNodeSelection(st, func(candidate *Store) error {
 				return a.useNodeInStore(candidate, id, scope)
 			})
 		default:
@@ -1378,28 +1410,38 @@ func (a *App) listNodes(st *Store) error {
 		fmt.Println("节点列表为空")
 		return nil
 	}
+	usage := nodeUsage(st)
 	for _, n := range st.Nodes {
-		usage := []string{}
-		if st.DefaultNodeID == n.ID {
-			usage = append(usage, "默认")
-		}
-		for sc, id := range st.SceneNodes {
-			if id == n.ID {
-				usage = append(usage, sceneName(sc))
-			}
-		}
-		if n.SubscriptionManaged && len(n.SubscriptionIDs) == 0 {
-			usage = append(usage, "订阅已移除，下次更新替换")
-		} else if !n.SubscriptionManaged {
-			usage = append(usage, "手动/旧版，订阅不自动清理")
-		}
-		usageText := strings.Join(usage, "、")
+		usageText := strings.Join(usage[n.ID], "、")
 		if usageText == "" {
 			usageText = "未指定"
 		}
 		fmt.Printf("%s [%s] %s（用途：%s）\n", n.ID, n.Protocol, n.Name, usageText)
 	}
 	return nil
+}
+
+func nodeUsage(st *Store) map[string][]string {
+	usage := make(map[string][]string)
+	if id := st.DefaultNodeID; id != "" {
+		usage[id] = append(usage[id], "默认")
+	}
+	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
+		id := st.selectedNodeID(scene)
+		kind := "单独指定"
+		if st.SceneNodes[scene] == "" {
+			kind = "跟随默认"
+		}
+		usage[id] = append(usage[id], menuSceneName(scene)+"（"+kind+"）")
+	}
+	for _, n := range st.Nodes {
+		if !n.SubscriptionManaged {
+			usage[n.ID] = append(usage[n.ID], "手动/旧版，订阅不自动清理")
+		} else if len(n.SubscriptionIDs) == 0 {
+			usage[n.ID] = append(usage[n.ID], "订阅已移除，下次更新替换")
+		}
+	}
+	return usage
 }
 
 func (a *App) removeNode(st *Store, id string) error {
@@ -1504,7 +1546,7 @@ func normalizeScope(scope string) string {
 		return "global"
 	case "开发":
 		return "dev"
-	case "电报", "tg":
+	case "电报", "tg", "Telegram":
 		return "telegram"
 	case "全部":
 		return "all"
@@ -1526,13 +1568,34 @@ func (a *App) useNodeInStore(st *Store, id, scope string) error {
 		st.SceneNodes[Scene(scope)] = id
 	case "all":
 		st.DefaultNodeID = id
-		st.SceneNodes[SceneGlobal] = id
-		st.SceneNodes[SceneDev] = id
-		st.SceneNodes[SceneTelegram] = id
+		clear(st.SceneNodes)
 	default:
 		return fmt.Errorf("未知节点使用范围：%s，可用范围：default(默认)/global(全局)/dev(开发)/telegram(电报)/all(全部)", scope)
 	}
 	return nil
+}
+
+func hasNodeBinding(st *Store, scope string) bool {
+	if scope == "all" {
+		return len(st.SceneNodes) > 0
+	}
+	return st.SceneNodes[Scene(scope)] != ""
+}
+
+// Only an explicit request releases existing bindings, including v0.14
+// bindings that happen to match the current default.
+func followDefaultNode(scope string) func(*Store) error {
+	return func(st *Store) error {
+		switch {
+		case scope == "all":
+			clear(st.SceneNodes)
+		case knownScene(Scene(scope)):
+			delete(st.SceneNodes, Scene(scope))
+		default:
+			return fmt.Errorf("无效的跟随范围，请选择全局、开发、Telegram 或全部")
+		}
+		return nil
+	}
 }
 
 func (a *App) importSubscriptionWithLock(sub string) error {
@@ -1571,28 +1634,6 @@ func containsString(values []string, want string) bool {
 		}
 	}
 	return false
-}
-
-func (a *App) runSpeedTests(nodes []Node) ([]SpeedResult, error) {
-	workers, err := nodeProbeWorkerCount()
-	if err != nil {
-		return nil, err
-	}
-	signalCtx, stop := nodeProbeSignalContext()
-	defer stop()
-	ctx, cancel := context.WithTimeout(signalCtx, nodeProbeBatchTimeout)
-	defer cancel()
-	started := time.Now()
-	if err := a.validateNodeProbeBatch(ctx); err != nil {
-		return nil, fmt.Errorf("节点测试准备失败，未保存结果或切换节点：%w", err)
-	}
-	results, err := runNodeProbeBatch(ctx, nodes, workers, a.probeNode)
-	// Use one timestamp for the whole batch, including nodes queued behind
-	// slow requests. A late worker must not overwrite a newer batch.
-	for i := range results {
-		results[i].TestedAt = started
-	}
-	return results, err
 }
 
 func runSpeedTestsWith(nodes []Node, test func(Node) error) []SpeedResult {
@@ -1645,8 +1686,8 @@ func mergeSpeedResults(st *Store, snapshot []Node, results []SpeedResult) map[st
 	return fresh
 }
 
-func (a *App) loadNodeSnapshotWithLock() ([]Node, error) {
-	var nodes []Node
+func (a *App) loadNodeSnapshotWithLock() (*Store, error) {
+	var snapshot *Store
 	err := a.withStoreLock(func() error {
 		st, err := a.loadStore()
 		if err != nil {
@@ -1655,22 +1696,22 @@ func (a *App) loadNodeSnapshotWithLock() ([]Node, error) {
 		if len(st.Nodes) == 0 {
 			return fmt.Errorf("没有可测速节点")
 		}
-		nodes = append([]Node(nil), st.Nodes...)
+		snapshot = st
 		return nil
 	})
-	return nodes, err
-
+	return snapshot, err
 }
 
-func (a *App) speedTestWithLock() error {
+func (a *App) speedTestWithLock(scope string) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
-	nodes, err := a.loadNodeSnapshotWithLock()
+	snapshot, err := a.loadNodeSnapshotWithLock()
 	if err != nil {
 		return err
 	}
-	results, err := a.runSpeedTests(nodes)
+	nodes := snapshot.Nodes
+	results, err := a.runSpeedTests(nodes, scope)
 	printSpeedResults(nodes, results)
 	if err != nil {
 		return err
@@ -1721,22 +1762,26 @@ func (a *App) autoSelectWithLock(scope string) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
-	nodes, err := a.loadNodeSnapshotWithLock()
+	snapshot, err := a.loadNodeSnapshotWithLock()
 	if err != nil {
 		return err
 	}
-	results, err := a.runSpeedTests(nodes)
-	printSpeedResults(nodes, results)
+	results, err := a.runSpeedTests(snapshot.Nodes, scope)
+	printSpeedResults(snapshot.Nodes, results)
 	if err != nil {
 		return err
 	}
-	return a.withStoreLock(func() error {
-		st, err := a.loadStore()
-		if err != nil {
-			return err
+	return a.commitAutoSelection(snapshot, scope, results)
+}
+
+func (a *App) commitAutoSelection(snapshot *Store, scope string, results []SpeedResult) error {
+	return a.withLockedStoreRoot(func(st *Store) error {
+		// In particular, "auto all" must not remove a pin added while probes ran.
+		if !reflect.DeepEqual(st, snapshot) {
+			return fmt.Errorf("测速期间节点或配置发生变化，未切换节点，请重试")
 		}
-		return a.commitNodeStoreMutation(st, func(candidate *Store) error {
-			fresh := mergeSpeedResults(candidate, nodes, results)
+		return a.commitNodeSelection(st, func(candidate *Store) error {
+			fresh := mergeSpeedResults(candidate, snapshot.Nodes, results)
 			id := fastestNodeID(fresh)
 			if id == "" {
 				return fmt.Errorf("没有可用节点")

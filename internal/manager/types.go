@@ -56,6 +56,7 @@ type Config struct {
 	ManageOpenClawConfig bool
 	AllowPublicBind      bool
 	runtimeOverrides     runtimeConfigOverrideMask
+	testURLExplicit      bool
 }
 
 const defaultTestURL = "https://www.google.com/generate_204"
@@ -79,10 +80,11 @@ func DefaultConfig() Config {
 		// applyTelegram 对不存在的目标会跳过注入（不生成 phantom drop-in），因此这里锚定
 		// root 用户级 hermes 不会在未安装时留下残留 drop-in。
 		TGTargetServices:     splitFields(defaultTGTargets),
-		TestURL:              envString("PROXYSCENE_TEST_URL", defaultTestURL),
 		ManageOpenClawConfig: true,
 	}
 
+	// An explicitly selected Google test URL also overrides the dev and TG defaults.
+	cfg.TestURL, cfg.testURLExplicit = runtimeStringEnv("PROXYSCENE_TEST_URL", defaultTestURL)
 	cfg.ProxyHost, cfg.runtimeOverrides.ProxyHost = runtimeStringEnv("PROXYSCENE_HOST", cfg.ProxyHost)
 	cfg.DevHTTPPort, cfg.runtimeOverrides.DevHTTPPort = runtimePortEnv("PROXYSCENE_DEV_HTTP_PORT", cfg.DevHTTPPort)
 	cfg.TGHTTPPort, cfg.runtimeOverrides.TGHTTPPort = runtimePortEnv("PROXYSCENE_TG_HTTP_PORT", cfg.TGHTTPPort)

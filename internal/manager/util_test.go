@@ -457,7 +457,8 @@ func TestUseNodeInStoreChineseScopeAliases(t *testing.T) {
 	if err := a.useNodeInStore(st, id, "全部"); err != nil {
 		t.Fatalf("中文范围 全部 应被接受：%v", err)
 	}
-	if st.DefaultNodeID != id || st.SceneNodes[SceneDev] != id || st.SceneNodes[SceneTelegram] != id {
+	if st.DefaultNodeID != id || len(st.SceneNodes) != 0 || st.selectedNodeID(SceneGlobal) != id ||
+		st.selectedNodeID(SceneDev) != id || st.selectedNodeID(SceneTelegram) != id {
 		t.Fatalf("全部 未生效：default=%q scenes=%+v", st.DefaultNodeID, st.SceneNodes)
 	}
 	if err := a.useNodeInStore(st, id, "bogus"); err == nil {

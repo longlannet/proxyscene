@@ -38,6 +38,7 @@ coverage.out
 /state.json.bak
 /runtime-transition.json
 /core-loaded.json
+/failover.json
 /.state.lock
 /dev-proxy-backup.json
 dev-proxy-backup.json.bak

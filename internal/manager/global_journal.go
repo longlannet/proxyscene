@@ -105,10 +105,35 @@ func globalProxyDesiredArtifacts(cfg Config) map[string][]byte {
 	}
 }
 
-func globalProxyArtifactContents(httpProxy, socksProxy string) ([]byte, []byte) {
+// Keep the pre-v0.15 template exact for existing journals and legacy adoption.
+func legacyGlobalProxyArtifactContents(httpProxy, socksProxy string) ([]byte, []byte) {
 	profile := fmt.Sprintf("# 由 proxyscene 管理\nexport http_proxy=%q\nexport https_proxy=%q\nexport all_proxy=%q\nexport HTTP_PROXY=%q\nexport HTTPS_PROXY=%q\nexport ALL_PROXY=%q\n", httpProxy, httpProxy, socksProxy, httpProxy, httpProxy, socksProxy)
 	apt := fmt.Sprintf("// 由 proxyscene 管理\nAcquire::http::Proxy %q;\nAcquire::https::Proxy %q;\n", httpProxy, httpProxy)
 	return []byte(profile), []byte(apt)
+}
+
+// Run in the login shell so each user retains their own exclusions. Match
+// complete comma-separated fields, and leave a standalone "*" intact for
+// clients that only recognize it as the entire list. Use no helper variables
+// or functions in the sourcing shell.
+const globalProxyLoopbackProfile = `no_proxy="${no_proxy:-${NO_PROXY-}}"
+NO_PROXY="${NO_PROXY:-$no_proxy}"
+if [ "$no_proxy" != '*' ]; then
+  case ",$no_proxy," in *,localhost,*) ;; *) no_proxy="${no_proxy:+$no_proxy,}localhost" ;; esac
+  case ",$no_proxy," in *,127.0.0.1,*) ;; *) no_proxy="${no_proxy:+$no_proxy,}127.0.0.1" ;; esac
+  case ",$no_proxy," in *,::1,*) ;; *) no_proxy="${no_proxy:+$no_proxy,}::1" ;; esac
+fi
+if [ "$NO_PROXY" != '*' ]; then
+  case ",$NO_PROXY," in *,localhost,*) ;; *) NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost" ;; esac
+  case ",$NO_PROXY," in *,127.0.0.1,*) ;; *) NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1" ;; esac
+  case ",$NO_PROXY," in *,::1,*) ;; *) NO_PROXY="${NO_PROXY:+$NO_PROXY,}::1" ;; esac
+fi
+export no_proxy NO_PROXY
+`
+
+func globalProxyArtifactContents(httpProxy, socksProxy string) ([]byte, []byte) {
+	profile, apt := legacyGlobalProxyArtifactContents(httpProxy, socksProxy)
+	return append(profile, globalProxyLoopbackProfile...), apt
 }
 
 func parseCanonicalQuotedAssignment(line, prefix, suffix string) (string, bool) {
@@ -172,7 +197,7 @@ func parseLegacyGlobalProxyArtifacts(profileRaw, aptRaw []byte) bool {
 	if !okHTTP || !okHTTPS || aptHTTP != httpProxy || aptHTTPS != httpProxy {
 		return false
 	}
-	wantProfile, wantAPT := globalProxyArtifactContents(httpProxy, socksProxy)
+	wantProfile, wantAPT := legacyGlobalProxyArtifactContents(httpProxy, socksProxy)
 	return bytes.Equal(profileRaw, wantProfile) && bytes.Equal(aptRaw, wantAPT)
 }
 
@@ -776,6 +801,9 @@ func validateGlobalManagedPair(profile, apt []byte, allowEmpty bool) error {
 	if len(profile) == 0 && len(apt) == 0 && allowEmpty {
 		return nil
 	}
+	// Prepared journals may contain a v0.14 managed pair and a v0.15
+	// pending pair together. Only the exact new suffix is optional.
+	profile = bytes.TrimSuffix(profile, []byte(globalProxyLoopbackProfile))
 	if len(profile) == 0 || len(apt) == 0 || !parseLegacyGlobalProxyArtifacts(profile, apt) {
 		return fmt.Errorf("两份内容不是互相一致的 proxyscene 全局代理模板")
 	}

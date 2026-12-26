@@ -128,6 +128,7 @@ from pathlib import Path
 E=Path('/evidence'); P=Path('/www/wwwroot/dl.ll.cd/proxyscene')
 expected=json.loads(Path('/inputs/identities.json').read_text())
 tag=expected['candidate']['tag']; scenario=Path('/inputs/scenario').read_text()
+candidate_version=tuple(map(int,tag[1:].split('.')))
 checks=[]
 def run(name,args,succeeds=True,trace=False,data=None):
     actual=['strace','-f','-qq','-s','256','-e','trace=connect','-o',str(E/(name+'.trace'))]+args if trace else args
@@ -166,6 +167,15 @@ def preserved(before,after,exact=False):
     assert after['global_profile_sha256']==before['global_profile_sha256']
     for field in ('nodes','subscriptions','default_node_id','scene_nodes','scene_enabled','runtime_config'):
         assert after['state'].get(field)==before['state'].get(field),field
+
+def expected_upgrade_profile(before):
+    # The official v0.11.0 fixture uses default HTTP/SOCKS ports. Pin both
+    # whole templates, allowing only the v0.15.0 loopback rule migration.
+    digest=before['global_profile_sha256']
+    assert digest=='2202153ddc42787cc3a201e6358856baa1d200e4d04fda79220a3c5d23307f90'
+    if candidate_version < (0,15,0):
+        return digest
+    return '9ce5230c816260a4ce90501792503b6eea58ed5680d8f1ad68e1d427cb40fe86'
 
 def expected_upgrade_config(before):
     # This fixture has exactly one VLESS endpoint. Permit only the known
@@ -241,9 +251,10 @@ else:
             assert '另一个' in output or '锁' in output,output
             preserved(before,snapshot(),exact=True)
     expected_config=expected_upgrade_config(before)
+    expected_profile=expected_upgrade_profile(before)
     run('default-running-self-update',['/usr/local/bin/proxyscene','update','--yes'],trace=True)
     identity('candidate'); after=snapshot()
-    preserved({**before,'config_sha256':expected_config},after)
+    preserved({**before,'config_sha256':expected_config,'global_profile_sha256':expected_profile},after)
     (E/'after-update.json').write_text(json.dumps(after,indent=2)+'\n')
     run('updated-current-check',['/usr/local/bin/proxyscene','update','--check'],trace=True)
     run('candidate-node-probe',['/usr/local/bin/proxyscene','node','test'])
@@ -251,7 +262,11 @@ else:
     assert (probed['pid'],probed['invocation_id'])==(after['pid'],after['invocation_id']),'node probe restarted the active production core'
     results=probed['state']['speed_results']; assert len(results)==1,results
     result=results[probed['state']['nodes'][0]['id']]
-    assert result['success'] is False and result['error']=='节点 HTTPS 代理请求失败或超时（连接、认证或证书验证未通过）',result
+    failure='节点 HTTPS 代理请求失败或超时（连接、认证或证书验证未通过）'
+    if candidate_version >= (0,15,0):
+        assert result['target']=='Google',result
+        failure='Google '+failure
+    assert result['success'] is False and result['error']==failure,result
     (E/'after-node-probe.json').write_text(json.dumps(probed,indent=2)+'\n')
     # A lower stable index must not roll back installed manager or runtime.
     (P/'latest.json').write_bytes(Path('/inputs/baseline-latest.json').read_bytes())
