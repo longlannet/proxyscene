@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -192,6 +193,9 @@ func (a *App) backupDevConfig(user string) error {
 	gitAvailable := devCommandExists("git")
 	npmAvailable := devCommandExists("npm")
 	backup, err := a.loadDevBackup()
+	if a.userFiles != nil && !reflect.DeepEqual(backup, a.userFiles.resources.Dev.Before) {
+		return errDevPlanChanged
+	}
 	if err == nil && backup.User != user {
 		previousUser := backup.User
 		// A runtime-user transition may have applied the candidate user and then
@@ -257,7 +261,7 @@ func (a *App) backupDevConfig(user string) error {
 			}
 		}
 		if changed {
-			return a.writeDevBackup(backup)
+			return a.recordDevOwnership(backup)
 		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -294,7 +298,7 @@ func (a *App) backupDevConfig(user string) error {
 			return fmt.Errorf("读取 npm https-proxy 原值失败：%w", err)
 		}
 	}
-	return a.writeDevBackup(&newBackup)
+	return a.recordDevOwnership(&newBackup)
 }
 
 func devGitConfigPath(identity *persistedUserIdentity, location devGitConfigLocation) (string, error) {
@@ -330,6 +334,9 @@ func devGitConfigLocationExists(identity *persistedUserIdentity, location devGit
 		return false, fmt.Errorf("检查 Git global 配置目录失败（拒绝符号链接）：%s：%w", filepath.Dir(path), err)
 	}
 	defer syscall.Close(dirFD)
+	if err := ensureDevConfigNoQuarantine(dirFD); err != nil {
+		return false, err
+	}
 	fd, err := syscall.Openat(dirFD, base, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err == syscall.ENOENT {
 		return false, nil
@@ -460,6 +467,9 @@ func commandExitCode(err error) int {
 
 func (a *App) restoreDev() error {
 	backup, err := a.loadDevBackup()
+	if a.userFiles != nil && !reflect.DeepEqual(backup, a.userFiles.resources.Dev.Before) {
+		return errDevPlanChanged
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// An earlier restore may have unlinked the backup and then failed its
@@ -483,8 +493,8 @@ func (a *App) restoreDev() error {
 	if err := a.resumeDevApplyRollback(backup); err != nil {
 		return fmt.Errorf("完成开发代理上一轮应用回滚失败：%w", err)
 	}
-	managedHTTP := managedDevProxyValues(backup, true, a.cfg.HTTPAddr(SceneDev))
-	managedHTTPS := managedDevProxyValues(backup, false, a.cfg.HTTPAddr(SceneDev))
+	managedHTTP := managedDevProxyValues(backup, true)
+	managedHTTPS := managedDevProxyValues(backup, false)
 	var errs []error
 	if backup.GitManaged {
 		if err := a.restoreDevGitProxy(backup, "http.proxy", backup.GitHTTPProxy, managedHTTP, &backup.GitHTTPRestore); err != nil {
@@ -559,8 +569,8 @@ func (a *App) restoreDevProxySnapshotDurable(snapshot *devProxyBackup, managedPr
 		snapshot.NPMManaged && !backup.NPMManaged {
 		return fmt.Errorf("开发代理应用快照与 ownership 备份的版本、工具范围或身份不一致")
 	}
-	if !containsString(managedDevProxyValues(backup, true, a.cfg.HTTPAddr(SceneDev)), managedProxy) ||
-		!containsString(managedDevProxyValues(backup, false, a.cfg.HTTPAddr(SceneDev)), managedProxy) {
+	if !containsString(managedDevProxyValues(backup, true), managedProxy) ||
+		!containsString(managedDevProxyValues(backup, false), managedProxy) {
 		return fmt.Errorf("开发代理应用回滚值不属于当前 ownership 备份：%s", managedProxy)
 	}
 	backup.ApplyRollback = &devApplyRollback{
@@ -658,6 +668,15 @@ func (a *App) restoreDevGitProxy(backup *devProxyBackup, key string, original, m
 		return fmt.Errorf("读取 git %s 当前值失败：%w", key, err)
 	}
 	if *plan == nil {
+		if item := a.plannedDevUser(backup.User); item != nil && item.Release != nil && backup.ApplyRollback == nil {
+			before := item.Values.GitHTTPProxy
+			if key == "https.proxy" {
+				before = item.Values.GitHTTPSProxy
+			}
+			if !slices.Equal(current, before) {
+				return errDevPlanChanged
+			}
+		}
 		if !containsManagedDevValue(current, managed) {
 			*plan = &devGitRestorePlan{
 				Phase:   devRestorePhaseDone,
@@ -692,9 +711,9 @@ func (a *App) restoreDevGitProxy(backup *devProxyBackup, key string, original, m
 		// The command completed before a crash or an ambiguous journal write.
 		case slices.Equal(current, before):
 			if restorePlan.Next == 0 {
-				err = devMutateGitConfig(backup.User, backup.Identity, backup.GitConfigLocation, before, "--unset-all", "--", key)
+				err = devMutateGitConfig(a.userFiles, backup.User, backup.Identity, backup.GitConfigLocation, before, "--unset-all", "--", key)
 			} else {
-				err = devMutateGitConfig(backup.User, backup.Identity, backup.GitConfigLocation, before, "--add", "--", key, restorePlan.Desired[restorePlan.Next-1])
+				err = devMutateGitConfig(a.userFiles, backup.User, backup.Identity, backup.GitConfigLocation, before, "--add", "--", key, restorePlan.Desired[restorePlan.Next-1])
 			}
 			if err != nil {
 				return fmt.Errorf("执行 git %s 恢复步骤 %d 失败：%w", key, restorePlan.Next, err)
@@ -736,14 +755,20 @@ func (a *App) restoreDevNPMProxy(backup *devProxyBackup, key string, original *s
 	if *plan != nil && (*plan).Phase == devRestorePhaseDone {
 		return nil
 	}
-	if !devCommandExists("npm") {
-		return fmt.Errorf("恢复 npm %s 失败：找不到 npm", key)
-	}
 	current, err := getNPMConfigForIdentity(backup.User, backup.Identity, key)
 	if err != nil {
 		return fmt.Errorf("读取 npm %s 当前值失败：%w", key, err)
 	}
 	if *plan == nil {
+		if item := a.plannedDevUser(backup.User); item != nil && item.Release != nil && backup.ApplyRollback == nil {
+			before := item.Values.NPMProxy
+			if key == "https-proxy" {
+				before = item.Values.NPMHTTPSProxy
+			}
+			if !optionalStringsEqual(current, before) {
+				return errDevPlanChanged
+			}
+		}
 		if current == nil || !containsManagedNPMProxy(managed, *current) {
 			*plan = &devNPMRestorePlan{
 				Phase:   devRestorePhaseDone,
@@ -774,7 +799,7 @@ func (a *App) restoreDevNPMProxy(backup *devProxyBackup, key string, original *s
 	if !optionalStringsEqual(current, restorePlan.Before) {
 		return fmt.Errorf("npm %s 在恢复期间被并发修改，拒绝覆盖并保留开发代理备份", key)
 	}
-	err = devMutateNPMConfig(backup.User, backup.Identity, key, restorePlan.Before, restorePlan.Desired)
+	err = devMutateNPMConfig(a.userFiles, backup.User, backup.Identity, key, restorePlan.Before, restorePlan.Desired)
 	if err != nil {
 		return err
 	}
@@ -793,6 +818,11 @@ func (a *App) restoreDevNPMProxy(backup *devProxyBackup, key string, original *s
 }
 
 func desiredGitProxyValues(original, current, managed []string) []string {
+	// If the administrator replaced all managed values, release is a no-op.
+	// Both the journal and the outer compensator must derive this same result.
+	if !containsManagedDevValue(current, managed) {
+		return slices.Clone(current)
+	}
 	values := append(make([]string, 0, len(original)+len(current)), original...)
 	for _, value := range current {
 		if !containsString(managed, value) {
@@ -870,7 +900,7 @@ func mergeManagedDevProxyValues(backup *devProxyBackup, proxy string) bool {
 	return changed || len(backup.ManagedHTTPProxies) != beforeHTTP || len(backup.ManagedHTTPSProxies) != beforeHTTPS
 }
 
-func managedDevProxyValues(backup *devProxyBackup, httpProxy bool, fallback string) []string {
+func managedDevProxyValues(backup *devProxyBackup, httpProxy bool) []string {
 	values := []string{}
 	if httpProxy {
 		values = appendUniqueString(values, backup.ManagedHTTPProxy)
@@ -883,7 +913,6 @@ func managedDevProxyValues(backup *devProxyBackup, httpProxy bool, fallback stri
 			values = appendUniqueString(values, v)
 		}
 	}
-	values = appendUniqueString(values, fallback)
 	return values
 }
 
@@ -950,8 +979,14 @@ func validateDevProxyBackup(backup *devProxyBackup) error {
 		}
 	}
 	for name, value := range map[string]*string{
-		"npm_proxy":           backup.NPMProxy,
-		"npm_https_proxy":     backup.NPMHTTPSProxy,
+		"npm_proxy":       backup.NPMProxy,
+		"npm_https_proxy": backup.NPMHTTPSProxy,
+	} {
+		if err := validateDevNPMValue(name, value); err != nil {
+			return err
+		}
+	}
+	for name, value := range map[string]*string{
 		"managed_http_proxy":  stringPointerIfPresent(backup.ManagedHTTPProxy),
 		"managed_https_proxy": stringPointerIfPresent(backup.ManagedHTTPSProxy),
 	} {
@@ -1016,10 +1051,10 @@ func validateDevNPMRestorePlan(name string, plan *devNPMRestorePlan) error {
 	if plan.Phase != devRestorePhasePrepared && plan.Phase != devRestorePhaseDone {
 		return fmt.Errorf("开发代理 %s phase 无效", name)
 	}
-	if err := validateDevProxyValue(name+".before", plan.Before); err != nil {
+	if err := validateDevNPMValue(name+".before", plan.Before); err != nil {
 		return err
 	}
-	return validateDevProxyValue(name+".desired", plan.Desired)
+	return validateDevNPMValue(name+".desired", plan.Desired)
 }
 
 func validateDevApplyRollback(backup *devProxyBackup) error {
@@ -1039,8 +1074,8 @@ func validateDevApplyRollback(backup *devProxyBackup) error {
 	if err := validateDevProxyValue("apply_rollback.managed_proxy", &rollback.ManagedProxy); err != nil {
 		return err
 	}
-	if !containsString(managedDevProxyValues(backup, true, ""), rollback.ManagedProxy) ||
-		!containsString(managedDevProxyValues(backup, false, ""), rollback.ManagedProxy) {
+	if !containsString(managedDevProxyValues(backup, true), rollback.ManagedProxy) ||
+		!containsString(managedDevProxyValues(backup, false), rollback.ManagedProxy) {
 		return fmt.Errorf("开发代理 apply_rollback managed_proxy 不属于 ownership 备份")
 	}
 	for name, values := range map[string][]string{
@@ -1055,7 +1090,7 @@ func validateDevApplyRollback(backup *devProxyBackup) error {
 		"apply_rollback.npm_proxy":       rollback.NPMProxy,
 		"apply_rollback.npm_https_proxy": rollback.NPMHTTPSProxy,
 	} {
-		if err := validateDevProxyValue(name, value); err != nil {
+		if err := validateDevNPMValue(name, value); err != nil {
 			return err
 		}
 	}
@@ -1097,6 +1132,14 @@ func validateDevProxyValueList(name string, values []string) error {
 		}
 	}
 	return nil
+}
+
+// An explicit empty npm key shadows lower-precedence configuration.
+func validateDevNPMValue(name string, value *string) error {
+	if value != nil && *value == "" {
+		return nil
+	}
+	return validateDevProxyValue(name, value)
 }
 
 func validateDevProxyValue(name string, value *string) error {

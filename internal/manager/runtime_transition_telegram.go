@@ -234,6 +234,9 @@ func compensateRuntimeTelegram(app *App, snapshot *runtimeTelegramResources, che
 	if err := validateRuntimeTelegramSettled(snapshot); err != nil {
 		return err
 	}
+	if err := app.userFiles.settle(SceneTelegram); err != nil {
+		return err
+	}
 	var errs []error
 	// Legacy handoff is the last forward operation, so restore it first.
 	for i := len(snapshot.Legacy) - 1; i >= 0; i-- {
@@ -479,6 +482,24 @@ func runtimeOpenClawEntryAllowed(item *runtimeOpenClawResource, entry *openClawP
 	return true
 }
 
+// The user may have edited the proxy between validating the entire plan
+// and acquiring this user's journal lock. Reuse the recovery checks for
+// identity, target, exact original lexeme and enclosing JSON5 structure.
+func (tx *runtimeUserFiles) allowsNewOpenClawEntry(entry *openClawProxyJournalEntry) bool {
+	if tx == nil {
+		return true
+	}
+	if snapshot := tx.resources.Telegram; snapshot != nil {
+		for i := range snapshot.OpenClaw {
+			item := &snapshot.OpenClaw[i]
+			if item.User == entry.User {
+				return item.Before == nil && item.AllowedProxy == entry.ManagedValue && runtimeOpenClawEntryAllowed(item, entry)
+			}
+		}
+	}
+	return false
+}
+
 func compensateRuntimeOpenClaw(app *App, snapshot *runtimeTelegramResources, item *runtimeOpenClawResource) error {
 	if err := verifyOpenClawUserIdentity(item.User, item.Identity); err != nil {
 		return err
@@ -493,6 +514,11 @@ func compensateRuntimeOpenClaw(app *App, snapshot *runtimeTelegramResources, ite
 	entry := journal.Users[item.User]
 	if !runtimeOpenClawEntryAllowed(item, entry) {
 		return errors.New("用户OpenClaw当前ownership超出事务范围")
+	}
+	// Acquiring ownership is durable before any file mutation. Nothing was
+	// started for this user if the journal is unchanged and had no entry.
+	if entry == nil && item.Before == nil && journal.Generation == snapshot.OpenClawGeneration {
+		return nil
 	}
 	path, err := app.openClawConfigPath(item.User, item.Identity)
 	if err != nil {
@@ -552,7 +578,7 @@ func compensateRuntimeOpenClaw(app *App, snapshot *runtimeTelegramResources, ite
 		}
 	}
 	if changed {
-		if err := writeOpenClawUserConfigCAS(item.User, item.Identity, path, raw, desired); err != nil {
+		if err := app.writeOpenClawUserConfigCAS(item.User, item.Identity, path, raw, desired); err != nil {
 			return err
 		}
 	}

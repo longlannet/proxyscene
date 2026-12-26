@@ -411,9 +411,9 @@ func TestNodeProtocolsRejectBadAuthenticationAndNodeTLS(t *testing.T) {
 			} else {
 				switch protocol {
 				case "vless", "vmess":
-					settings["vnext"].([]any)[0].(map[string]any)["users"].([]any)[0].(map[string]any)["id"] = "22222222-2222-2222-2222-222222222222"
+					settings["id"] = "22222222-2222-2222-2222-222222222222"
 				case "trojan", "ss":
-					settings["servers"].([]any)[0].(map[string]any)["password"] = "synthetic-wrong-password"
+					settings["password"] = "synthetic-wrong-password"
 				case "hysteria2":
 					pn.Outbound["streamSettings"].(map[string]any)["hysteriaSettings"].(map[string]any)["auth"] = "synthetic-wrong-password"
 				}
@@ -466,7 +466,7 @@ func TestHysteria2RealHTTPSCanWinAutoSelection(t *testing.T) {
 	opts.targetURL, opts.allowLocalTarget = target.URL, true
 	opts.tlsConfig = &tls.Config{RootCAs: ca.roots, MinVersion: tls.VersionTLS12}
 	opts.requestTimeout = time.Second
-	results := runNodeProbes(context.Background(), nodes, func(ctx context.Context, n Node) (time.Duration, error) {
+	results := runNodeProbes(context.Background(), nodes, nodeProbeConcurrency, func(ctx context.Context, n Node) (time.Duration, error) {
 		pn, err := parseRuntimeNode(n.RawURL)
 		if err != nil {
 			return 0, err

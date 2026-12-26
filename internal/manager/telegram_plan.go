@@ -391,6 +391,15 @@ func (a *App) inspectTelegramPlanTarget(target systemdTargetName, observed teleg
 				return item, false, fmt.Errorf("目标 %s 的 OpenClaw 配置已发生并发修改", key)
 			}
 		}
+		if !release {
+			_, _, err = replaceOpenClawTelegramProxy(item.content, a.cfg.HTTPAddr(SceneTelegram), true)
+		} else if clawOwned && (proxyStateMatchesString(current, present, clawEntry.ManagedValue) ||
+			(clawEntry.Phase == openClawPhasePrepared && proxyStateMatchesString(current, present, clawEntry.PendingManagedValue))) {
+			_, _, err = clawEntry.restoredConfig(item.content)
+		}
+		if err != nil {
+			return item, false, err
+		}
 	} else {
 		if unit.resolution.State == telegramUnitResolved {
 			validate := telegramValidateHermesTarget

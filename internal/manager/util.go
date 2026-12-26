@@ -289,6 +289,10 @@ func writeUserFileAtomicAtMode(dirFD int, base string, data []byte, perm os.File
 }
 
 func writeUserFileAtomicAtModeChecked(dirFD int, base string, data []byte, perm os.FileMode, uid, gid int, noReplace bool, beforePublish func() error) error {
+	return publishUserFileAt(dirFD, base, data, perm, uid, gid, noReplace, beforePublish, nil)
+}
+
+func publishUserFileAt(dirFD int, base string, data []byte, perm os.FileMode, uid, gid int, noReplace bool, beforePublish func() error, claim func(tmp string) error) error {
 	// Never expose credentials under the creator's group before Fchown, even
 	// when the destination is group-readable. Remove any inherited access ACL
 	// before writing so the requested POSIX permissions describe all readers.
@@ -337,6 +341,11 @@ func writeUserFileAtomicAtModeChecked(dirFD int, base string, data []byte, perm 
 	}
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
+			return err
+		}
+	}
+	if claim != nil {
+		if err := claim(tmpName); err != nil {
 			return err
 		}
 	}
@@ -1703,7 +1712,7 @@ func validateTestURL(raw string) error {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("代理测试地址必须是 http(s) URL：%s", raw)
+		return fmt.Errorf("代理测试地址必须是 http(s) URL")
 	}
 	return nil
 }

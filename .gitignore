@@ -40,6 +40,12 @@ coverage.out
 /core-loaded.json
 /.state.lock
 /dev-proxy-backup.json
+dev-proxy-backup.json.bak
+*-proxy-journal.json
+*-proxy-journal.json.bak
+*-proxy-journal.json.lock
+*.proxyscene-quarantine
+*.proxyscene-quarantine.*
 /xray.log
 /geoip.dat
 /geosite.dat

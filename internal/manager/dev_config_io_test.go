@@ -29,8 +29,9 @@ func realDevConfigFixture(t *testing.T) (string, *persistedUserIdentity) {
 		return current, nil
 	}
 	devReadNPMConfig = readDevNPMConfig
-	devMutateNPMConfig = mutateDevNPMConfig
-	devMutateGitConfig = mutateDevGitConfig
+	devMutateNPMConfig = mutateDevNPMConfigTx
+	devMutateGitConfig = mutateDevGitConfigTx
+	devReleaseAbandonedGitLock = releaseAbandonedDevGitLock
 	devResolveGitTopology = resolveDevGitGlobalTopology
 	devValidateGitTopology = validateDevGitGlobalTopology
 	devGitConfigExists = devGitConfigLocationExists
@@ -287,14 +288,14 @@ func TestDevGitRestoreRejectsEditAfterLastRead(t *testing.T) {
 	}
 	mutate := devMutateGitConfig
 	injected := false
-	devMutateGitConfig = func(user string, identity *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
+	devMutateGitConfig = func(tx *runtimeUserFiles, user string, identity *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
 		if !injected && args[2] == "http.proxy" {
 			injected = true
 			if err := devRunAsUser(user, identity, "git", "config", "--file", path, "--add", "http.proxy", "http://concurrent.invalid:8080"); err != nil {
 				return err
 			}
 		}
-		return mutate(user, identity, location, expected, args...)
+		return mutate(tx, user, identity, location, expected, args...)
 	}
 	if err := a.restoreDev(); !errors.Is(err, errUserFileChanged) {
 		t.Fatalf("race accepted: %v", err)

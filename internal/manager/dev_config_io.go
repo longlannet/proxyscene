@@ -2,6 +2,7 @@ package manager
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,9 +26,10 @@ const maxDevConfigBytes int64 = 8 << 20
 var errDevConfigMutationUncertain = errors.New("开发配置修改可能已提交")
 
 var (
-	devReadNPMConfig   = readDevNPMConfig
-	devMutateNPMConfig = mutateDevNPMConfig
-	devMutateGitConfig = mutateDevGitConfig
+	devReadNPMConfig           = readDevNPMConfig
+	devMutateNPMConfig         = mutateDevNPMConfigTx
+	devMutateGitConfig         = mutateDevGitConfigTx
+	devReleaseAbandonedGitLock = releaseAbandonedDevGitLock
 )
 
 // readDevConfig pins every directory below the recorded home and never follows
@@ -83,6 +85,10 @@ func readDevConfigAt(dirFD int, name string, uid int) ([]byte, bool, *userFileMe
 }
 
 func commitDevConfig(user string, identity *persistedUserIdentity, path string, before, after []byte, exists bool, metadata *userFileMetadata) error {
+	return commitDevConfigTx(nil, user, identity, path, before, after, exists, metadata)
+}
+
+func commitDevConfigTx(tx *runtimeUserFiles, user string, identity *persistedUserIdentity, path string, before, after []byte, exists bool, metadata *userFileMetadata) error {
 	if bytes.Equal(before, after) {
 		return nil
 	}
@@ -90,7 +96,21 @@ func commitDevConfig(user string, identity *persistedUserIdentity, path string, 
 		return fmt.Errorf("用户配置超过大小限制")
 	}
 	var err error
-	if exists {
+	if exists && tx != nil {
+		current, verifyErr := verifyPersistedUserIdentity(user, identity, devLookupUserIdentity)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		if metadata == nil {
+			return errUserFileChanged
+		}
+		err = tx.replace(SceneDev, user, current, path, before, after, metadata)
+		if err != nil && tx.resources.PendingUserFile == nil {
+			// The source name was never claimed. Do not roll back a
+			// concurrent administrator's change as our own mutation.
+			return err
+		}
+	} else if exists {
 		err = writeUserFileAtomicCASMetadataPersisted(user, identity, devLookupUserIdentity, path, before, after, metadata)
 	} else {
 		err = writeDevConfigCreatePersisted(user, identity, path, after)
@@ -151,6 +171,10 @@ func npmINIScalar(s string) (string, error) {
 		out.WriteByte(c)
 	}
 	return npmINITrim(out.String()), nil
+}
+
+func npmLiteralProxy(value string) bool {
+	return value == "" || value == "null" || value == "undefined"
 }
 
 func parseNPMProxyConfig(data []byte) (npmProxyConfig, error) {
@@ -226,14 +250,15 @@ func parseNPMProxyConfig(data []byte) (npmProxyConfig, error) {
 		if value == "true" || value == "false" {
 			return result, fmt.Errorf("npm proxy 不支持布尔值")
 		}
-		if value == "" || value == "null" || value == "undefined" {
-			result.values[key] = nil
-		} else {
-			if err := validateDevProxyValue(key, &value); err != nil {
-				return result, err
-			}
-			result.values[key] = &value
+		// Only a missing key is nil. Explicit null/empty values mask a
+		// global npm setting. Re-emit their literal syntax on release.
+		if npmLiteralProxy(value) && npmINITrim(rawValue) != value {
+			return result, fmt.Errorf("npm proxy 空值或特殊值的写法无法精确恢复")
 		}
+		if err := validateDevNPMValue(key, &value); err != nil {
+			return result, err
+		}
+		result.values[key] = &value
 		result.lines = append(result.lines, npmConfigLine{start: start, end: next, key: key})
 		start = next
 	}
@@ -259,6 +284,10 @@ func readDevNPMConfig(user string, identity *persistedUserIdentity, key string) 
 }
 
 func mutateDevNPMConfig(user string, identity *persistedUserIdentity, key string, expected, desired *string) error {
+	return mutateDevNPMConfigTx(nil, user, identity, key, expected, desired)
+}
+
+func mutateDevNPMConfigTx(tx *runtimeUserFiles, user string, identity *persistedUserIdentity, key string, expected, desired *string) error {
 	if err := validatePersistedUserIdentity(user, identity); err != nil {
 		return err
 	}
@@ -282,10 +311,13 @@ func mutateDevNPMConfig(user string, identity *persistedUserIdentity, key string
 	}
 	var updated bytes.Buffer
 	if desired != nil {
-		if err := validateDevProxyValue(key, desired); err != nil {
+		if err := validateDevNPMValue(key, desired); err != nil {
 			return err
 		}
 		encoded, _ := json.Marshal(*desired)
+		if npmLiteralProxy(*desired) {
+			encoded = []byte(*desired)
+		}
 		fmt.Fprintf(&updated, "%s=%s\n", key, encoded)
 	}
 	cursor := 0
@@ -304,7 +336,7 @@ func mutateDevNPMConfig(user string, identity *persistedUserIdentity, key string
 	if !optionalStringsEqual(check.values[key], desired) {
 		return fmt.Errorf("npm 用户配置写入值无法无损表达")
 	}
-	if err := commitDevConfig(user, identity, path, data, updated.Bytes(), exists, metadata); err != nil {
+	if err := commitDevConfigTx(tx, user, identity, path, data, updated.Bytes(), exists, metadata); err != nil {
 		return err
 	}
 	actual, err := readDevNPMConfig(user, identity, key)
@@ -315,6 +347,34 @@ func mutateDevNPMConfig(user string, identity *persistedUserIdentity, key string
 		return errors.Join(errDevConfigMutationUncertain, errUserFileChanged)
 	}
 	return nil
+}
+
+var errForeignDevGitLock = errors.New("开发代理：Git 配置已锁定，保留其它写入者的锁")
+
+func devGitLockMarker(path string) []byte {
+	return []byte("proxyscene Git configuration lock v1\n" + path + "\n")
+}
+
+// The Git lock precedes editing the private copy. A crash at that point
+// has no file claim or proxy changes that would otherwise reacquire it.
+func releaseAbandonedDevGitLock(values *devProxyBackup, current localUserIdentity) error {
+	path, err := devGitConfigPath(values.Identity, values.GitConfigLocation)
+	if err != nil {
+		return err
+	}
+	clean, dirFD, err := openUserFileDirForIdentity(values.User, current, path, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dirFD)
+	err = recoverDevGitLock(dirFD, filepath.Base(clean)+".lock", devGitLockMarker(clean), current.UID)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errForeignDevGitLock) {
+		return nil
+	}
+	return err
 }
 
 // Git's normal writers coordinate through <config>.lock. Publish a fully
@@ -331,7 +391,7 @@ func withDevGitLock(user string, identity *persistedUserIdentity, path string, f
 	}
 	defer syscall.Close(dirFD)
 	lockName := filepath.Base(clean) + ".lock"
-	marker := []byte("proxyscene Git configuration lock v1\n" + clean + "\n")
+	marker := devGitLockMarker(clean)
 	tmp, fd, err := createTempFileAt(dirFD, "proxyscene-git-lock", 0o600)
 	if err != nil {
 		return err
@@ -407,7 +467,7 @@ func recoverDevGitLock(dirFD int, name string, marker []byte, uid int) error {
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.Mode().IsRegular() || int(stat.Uid) != uid || info.Size() != int64(len(marker)) {
-		return fmt.Errorf("开发代理：Git 配置已锁定，保留其它写入者的锁")
+		return errForeignDevGitLock
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("开发代理：Git 配置事务仍在运行：%w", err)
@@ -417,7 +477,7 @@ func recoverDevGitLock(dirFD int, name string, marker []byte, uid int) error {
 		return err
 	}
 	if !bytes.Equal(data, marker) {
-		return fmt.Errorf("开发代理：Git 配置已锁定，保留其它写入者的锁")
+		return errForeignDevGitLock
 	}
 	var named unix.Stat_t
 	if err := unix.Fstatat(dirFD, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -433,6 +493,43 @@ func recoverDevGitLock(dirFD int, name string, marker []byte, uid int) error {
 }
 
 func mutateDevGitConfig(user string, identity *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
+	return mutateDevGitConfigTx(nil, user, identity, location, expected, args...)
+}
+
+// Let Git choose how to edit the file, but never pass a saved proxy (which
+// can contain credentials) to a child process. Verify Git reads back the
+// exact intended values from a private copy before committing any bytes.
+func fillGitProxyValue(dir, user string, identity *persistedUserIdentity, key string, updated []byte, marker, value string, want []string) ([]byte, error) {
+	if bytes.Count(updated, []byte(marker)) != 1 {
+		return nil, errUserFileChanged
+	}
+	escape := strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\t", "\\t", "\b", "\\b")
+	quoted := "\"" + escape.Replace(value) + "\""
+	updated = bytes.Replace(updated, []byte(marker), []byte(quoted), 1)
+	if int64(len(updated)) > maxDevConfigBytes {
+		return nil, fmt.Errorf("开发代理：Git 配置超过大小上限")
+	}
+	// Keep this copy in the outer, invoking-user-owned directory, separate
+	// from the target user's writable editing directory.
+	check, err := os.CreateTemp(dir, "verify-")
+	if err != nil {
+		return nil, err
+	}
+	if _, err = check.Write(updated); err == nil {
+		err = check.Chown(identity.UID, identity.GID)
+	}
+	if err = errors.Join(err, check.Close()); err != nil {
+		return nil, err
+	}
+	out, err := devOutputAsUser(user, identity, "git", "config", "--file", check.Name(), "--no-includes", "--null", "--get-all", "--", key)
+	values, parseErr := parseGitNullOutput(out)
+	if err != nil || parseErr != nil || !slices.Equal(values, want) {
+		return nil, fmt.Errorf("开发代理：Git 配置回读不匹配，拒绝写入")
+	}
+	return updated, nil
+}
+
+func mutateDevGitConfigTx(tx *runtimeUserFiles, user string, identity *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
 	if len(args) < 3 || args[1] != "--" {
 		return fmt.Errorf("开发代理：Git 配置修改参数无效")
 	}
@@ -495,7 +592,24 @@ func mutateDevGitConfig(user string, identity *persistedUserIdentity, location d
 		if !slices.Equal(values, expected) {
 			return errUserFileChanged
 		}
-		commandArgs := append([]string{"config", "--file", tempPath, "--no-includes"}, args...)
+		commandArgs := []string{"config", "--file", tempPath, "--no-includes", args[0], "--", key}
+		var marker string
+		var want []string
+		switch {
+		case args[0] == "--unset-all" && len(args) == 3:
+		case (args[0] == "--add" || args[0] == "--replace-all") && len(args) == 4:
+			if err := validateDevProxyValue(key, &args[3]); err != nil {
+				return err
+			}
+			marker = "proxyscene_" + rand.Text()
+			commandArgs = append(commandArgs, marker)
+			if args[0] == "--add" {
+				want = slices.Clone(expected)
+			}
+			want = append(want, args[3])
+		default:
+			return fmt.Errorf("开发代理：不支持的 Git 配置操作")
+		}
 		if err := devRunAsUser(user, identity, "git", commandArgs...); err != nil {
 			return err
 		}
@@ -506,10 +620,16 @@ func mutateDevGitConfig(user string, identity *persistedUserIdentity, location d
 		if !present {
 			return errUserFileChanged
 		}
+		if marker != "" {
+			updated, err = fillGitProxyValue(dir, user, identity, key, updated, marker, args[3], want)
+			if err != nil {
+				return err
+			}
+		}
 		if err := devValidateGitTopology(user, identity, location); err != nil {
 			return err
 		}
-		if err := commitDevConfig(user, identity, path, data, updated, exists, metadata); err != nil {
+		if err := commitDevConfigTx(tx, user, identity, path, data, updated, exists, metadata); err != nil {
 			return err
 		}
 		committed = true

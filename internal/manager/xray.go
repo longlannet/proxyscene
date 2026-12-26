@@ -289,7 +289,7 @@ func (a *App) testProxy() error {
 	}
 	req, err := http.NewRequest(http.MethodGet, a.cfg.TestURL, nil)
 	if err != nil {
-		return fmt.Errorf("创建代理测试请求失败：%s", a.cfg.TestURL)
+		return fmt.Errorf("创建代理测试请求失败，请检查测试地址")
 	}
 	req.Header.Set("User-Agent", "proxyscene/"+Version)
 	start := time.Now()

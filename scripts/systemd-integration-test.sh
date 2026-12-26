@@ -9,6 +9,7 @@ readonly BASELINE_CONTAINER_BUNDLE="/artifacts/baseline-amd64-bundle.tar.gz"
 readonly V071_BUNDLE_SHA256="08a12e5716166c76095c54f6ea8227db8f623a719051479ceb7d6720c5c0da38"
 readonly V080_BUNDLE_SHA256="6f650d09dcb67d1f745b2e381e6358b2821253edea8b365415f9922e0bbe171a"
 readonly V092_BUNDLE_SHA256="0464e87cb15fbcfd6f967202d805f2d699952a5c12053b9392d1025d34368cdc"
+readonly V0123_BUNDLE_SHA256="6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc"
 readonly V0110_BUNDLE_SHA256="2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab94643c0bcb4389a195"
 
 log() {
@@ -27,6 +28,7 @@ upgrade_baseline_identity() {
     "$V071_BUNDLE_SHA256") printf '%s\n' 'v0.7.1 1.22.12' ;;
     "$V080_BUNDLE_SHA256") printf '%s\n' 'v0.8.0 1.26.5' ;;
     "$V092_BUNDLE_SHA256") printf '%s\n' 'v0.9.2 1.27.1' ;;
+    "$V0123_BUNDLE_SHA256") printf '%s\n' 'v0.12.3 1.27.1' ;;
     "$V0110_BUNDLE_SHA256") printf '%s\n' 'v0.11.0 1.27.1' ;;
     *) fail "unsupported upgrade baseline bundle SHA256: $1" ;;
   esac
@@ -662,7 +664,7 @@ subscription_replacement_canary() {
   assert_core_process_loaded "subscription replacement core"
   assert_core_loaded_receipt
   assert_json /opt/proxyscene/config.json \
-    '([.outbounds[] | select(.tag == "proxy-global") | .settings.vnext[0].address] == ["198.51.100.11"])' \
+    '([.outbounds[] | select(.tag == "proxy-global") | .settings.address] == ["198.51.100.11"])' \
     "running core uses the replacement subscription endpoint"
   wait_for "subscription replacement retained custom listener" port_is_listening "$global_port"
   wait_for "subscription replacement ignored caller port override" port_is_not_listening 17999
@@ -1065,7 +1067,7 @@ FAULT_SYSTEMCTL
     cd "$old_dir"
     case "$baseline_version" in
       v0.7.1) ./install.sh --offline "$node_url" ;;
-      v0.8.0|v0.9.2|v0.11.0)
+      v0.8.0|v0.9.2|v0.11.0|v0.12.3)
         ./install.sh --offline
         printf '%s\n' "$node_url" | /usr/local/bin/proxyscene node add --stdin
         ;;
@@ -1092,15 +1094,15 @@ FAULT_SYSTEMCTL
       assert_json "$old_state" '.runtime_config == null' "v0.7.1 has no persisted runtime configuration"
       upgraded_global_port="$custom_port"
       ;;
-    v0.8.0|v0.9.2|v0.11.0)
+    v0.8.0|v0.9.2|v0.11.0|v0.12.3)
       assert_json "$old_state" ".runtime_config.global_http_port == $custom_port" \
         "$baseline_version custom global port persisted before upgrade"
       upgraded_global_port="$custom_port"
       ;;
   esac
 
-  if [[ "$baseline_version" == v0.11.0 ]]; then
-    log "save a subscription through the official v0.11.0 manager before upgrade"
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 ]]; then
+    log "save a subscription through the official $baseline_version manager before upgrade"
     install -d -m 0700 "$test_root/subscription-fixture"
     printf '%s\n' "$node_url" > "$test_root/subscription-fixture/nodes.txt"
     systemd-run --unit=proxyscene-subscription-fixture.service --property=Type=exec \
@@ -1164,6 +1166,29 @@ FAULT_SYSTEMCTL
     return 0
   fi
 
+  # Simulate a pending runtime transaction without disturbing the old
+  # process. The installer must refuse before touching the installed inodes.
+  (
+    cd "$current_dir"
+    receipt=/opt/proxyscene/runtime-transition.json
+    assert_no_path "$receipt"
+    printf 'pending fixture\n' > "$receipt"
+    chmod 0600 "$receipt"
+    files=(/usr/local/bin/proxyscene /opt/proxyscene/xray "$receipt" "$old_state" /opt/proxyscene/.managed-by-proxyscene)
+    stat -c '%d:%i %u:%g:%a %n' "${files[@]}" > "$test_root/before-pending.meta"
+    sha256sum "${files[@]}" > "$test_root/before-pending.sha256"
+    for skip in 0 1; do
+      expect_failure "pending transaction blocks upgrade" "$test_root/pending.log" \
+        env SKIP_MANAGER_INIT="$skip" ./install.sh --offline
+      assert_contains "$test_root/pending.log" 'proxyscene recover' "pending transaction guidance"
+      stat -c '%d:%i %u:%g:%a %n' "${files[@]}" | cmp - "$test_root/before-pending.meta"
+      sha256sum -c "$test_root/before-pending.sha256" >/dev/null
+      assert_eq "$upgrade_invocation" "$(systemctl show --property=InvocationID --value proxyscene.service)" "pending transaction invocation"
+    done
+    rm -- "$receipt"
+    printf 'PENDING_UPGRADE_REFUSAL_VERIFIED baseline=%s\n' "$baseline_version"
+  )
+
   log "upgrade $baseline_version in place with an active old executable"
   install -m 0755 "$fault_bin" "$trusted_fault_bin"
   (
@@ -1210,11 +1235,11 @@ FAULT_SYSTEMCTL
     ".inbounds[] | select(.tag == \"global-http\" and .port == $upgraded_global_port)" \
     "upgraded global inbound"
 
-  if [[ "$baseline_version" == v0.11.0 ]]; then
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 ]]; then
     jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
       "$old_state" > "$test_root/subscription-after-upgrade.json"
     cmp -- "$test_root/subscription-before-upgrade.json" "$test_root/subscription-after-upgrade.json" \
-      || fail "v0.11.0 upgrade changed saved nodes, subscriptions or active runtime settings"
+      || fail "$baseline_version upgrade changed saved nodes, subscriptions or active runtime settings"
     subscription_and_probe_canary "$test_root" "$old_state"
     systemctl stop -- proxyscene-subscription-fixture.service
     wait_for "stopped subscription fixture" port_is_not_listening 17897

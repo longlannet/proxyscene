@@ -49,6 +49,8 @@ var (
 	globalProxyCASAfterQuarantine = func(string) {}
 
 	errGlobalProxyArtifactChanged = errors.New("全局代理目标在读取后已被修改")
+	// Returned only before the first journal or artifact write in this step.
+	errGlobalPlanChanged = errors.New("全局代理资源在规划后变化，请重试")
 )
 
 type globalProxyJournal struct {
@@ -952,19 +954,47 @@ func (a *App) migrateLegacyGlobalProxyOwnership() error {
 }
 
 func (a *App) prepareGlobalProxyJournal(desired map[string][]byte) (*globalProxyJournal, error) {
+	return a.prepareGlobalProxyJournalForPlan(desired, nil)
+}
+
+// An unreadable target (for example, a new symlink) also invalidates the
+// snapshot. If nothing was written, earlier steps can still be compensated.
+func globalPlanReadError(plan *runtimeGlobalResource, err error) error {
+	if plan == nil {
+		return err
+	}
+	return errors.Join(errGlobalPlanChanged, err)
+}
+
+func (a *App) prepareGlobalProxyJournalForPlan(desired map[string][]byte, plan *runtimeGlobalResource) (*globalProxyJournal, error) {
 	journal, err := a.loadGlobalProxyJournal()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, globalPlanReadError(plan, err)
+	}
+	if plan != nil && !reflect.DeepEqual(journal, plan.Before) {
+		return nil, errGlobalPlanChanged
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		journal, err = a.newGlobalProxyJournal(desired)
 		if err != nil {
-			return nil, err
+			return nil, globalPlanReadError(plan, err)
+		}
+		// The original in this journal also becomes the CAS precondition.
+		// Never acquire an edit made after the outer transaction's snapshot.
+		if plan != nil {
+			if len(plan.Files) != len(journal.Artifacts) {
+				return nil, errGlobalPlanChanged
+			}
+			for i, artifact := range journal.Artifacts {
+				if !globalProxyStateMatchesOriginal(plan.Files[i].globalState(), artifact) {
+					return nil, fmt.Errorf("%w：%s", errGlobalPlanChanged, artifact.Path)
+				}
+			}
 		}
 		if err := a.saveGlobalProxyJournal(journal); err != nil {
 			return nil, fmt.Errorf("写入全局代理 ownership journal 失败：%w", err)
 		}
 		return journal, nil
-	}
-	if err != nil {
-		return nil, err
 	}
 	if journal.Phase == globalProxyPhaseRestoring {
 		if err := a.restoreGlobalWithJournal(); err != nil {
@@ -986,9 +1016,12 @@ func (a *App) prepareGlobalProxyJournal(desired map[string][]byte) (*globalProxy
 	for _, artifact := range journal.Artifacts {
 		current, readErr := readGlobalProxyArtifact(artifact.Path)
 		if readErr != nil {
-			return nil, fmt.Errorf("校验受管全局代理目标失败：%s：%w", artifact.Path, readErr)
+			return nil, globalPlanReadError(plan, fmt.Errorf("校验受管全局代理目标失败：%s：%w", artifact.Path, readErr))
 		}
 		if !globalProxyStateMatchesManaged(current, artifact.ManagedContent, artifact.ManagedMode, artifact.ManagedUID, artifact.ManagedGID) {
+			if plan != nil {
+				return nil, fmt.Errorf("%w：%s", errGlobalPlanChanged, artifact.Path)
+			}
 			return nil, fmt.Errorf("受管全局代理目标已被修改，拒绝覆盖：%s", artifact.Path)
 		}
 		managedMode, managedUID, managedGID, metadataErr := currentGlobalProxyManagedMetadata()
@@ -1008,8 +1041,12 @@ func (a *App) prepareGlobalProxyJournal(desired map[string][]byte) (*globalProxy
 }
 
 func (a *App) applyGlobalWithJournal() error {
+	return a.applyGlobalWithPlan(nil)
+}
+
+func (a *App) applyGlobalWithPlan(plan *runtimeGlobalResource) error {
 	desired := globalProxyDesiredArtifacts(a.cfg)
-	journal, err := a.prepareGlobalProxyJournal(desired)
+	journal, err := a.prepareGlobalProxyJournalForPlan(desired, plan)
 	if err != nil {
 		return err
 	}
@@ -1072,12 +1109,19 @@ func (a *App) applyGlobalWithJournal() error {
 }
 
 func (a *App) restoreGlobalWithJournal() error {
+	return a.restoreGlobalWithPlan(nil)
+}
+
+func (a *App) restoreGlobalWithPlan(plan *runtimeGlobalResource) error {
 	journal, err := a.loadGlobalProxyJournal()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return globalPlanReadError(plan, err)
+	}
+	if plan != nil && !reflect.DeepEqual(journal, plan.Before) {
+		return errGlobalPlanChanged
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 	states := make(map[string]globalProxyArtifactState, len(journal.Artifacts))
 	expectedStates := make(map[string][]globalProxyArtifactState, len(journal.Artifacts))
@@ -1090,10 +1134,13 @@ func (a *App) restoreGlobalWithJournal() error {
 			errs = append(errs, fmt.Errorf("读取全局代理目标失败：%s：%w", artifact.Path, readErr))
 			continue
 		}
+		if plan != nil && !globalProxyStateMatchesManaged(current, artifact.ManagedContent, artifact.ManagedMode, artifact.ManagedUID, artifact.ManagedGID) {
+			return fmt.Errorf("%w：%s", errGlobalPlanChanged, artifact.Path)
+		}
 		states[artifact.Path] = current
 	}
 	if err := errors.Join(errs...); err != nil {
-		return err
+		return globalPlanReadError(plan, err)
 	}
 	journalChanged := journal.Phase != globalProxyPhaseRestoring
 	for _, artifact := range journal.Artifacts {

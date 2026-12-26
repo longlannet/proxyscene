@@ -12,10 +12,10 @@ VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo d
 VERSION="${VERSION#v}"
 COMMIT="${COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git show -s --format=%ct HEAD 2>/dev/null || echo 0)}"
-XRAY_VERSION="v26.9.9"
-XRAY_COMMIT="52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120"
-XRAY_SOURCE_MODULE_VERSION="v1.260327.1-0.20260908222543-52a412d9e2f5"
-XRAY_SOURCE_MODULE_SUM="h1:BsUC2sCXcdVCb09SUh1iWku0ci779t4bUIlKUor1ZRI="
+XRAY_VERSION="v26.11.9"
+XRAY_COMMIT="676eaf66f8f05d4d558ee7a74b4736623d3feeb9"
+XRAY_SOURCE_MODULE_VERSION="v1.260327.1-0.20261109052709-676eaf66f8f0"
+XRAY_SOURCE_MODULE_SUM="h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo="
 
 fail() {
   printf 'release artifact verification failed: %s\n' "$*" >&2
@@ -159,7 +159,7 @@ for asset in "${expected_assets[@]}"; do
 done
 grep -Fxq "DEFAULT_MANAGER_VERSION=\"v${VERSION}\"" "$DIST/install.sh" \
   || fail "release install.sh is not bound to v${VERSION}"
-grep -Fxq "DEFAULT_XRAY_VERSION=\"${XRAY_VERSION}\"" "$DIST/install.sh" \
+grep -Fxq "DEFAULT_XRAY_VERSION=\"${XRAY_VERSION}-proxyscene.1\"" "$DIST/install.sh" \
   || fail "release install.sh is not bound to Xray ${XRAY_VERSION}"
 
 work="$(mktemp -d)"
@@ -224,7 +224,7 @@ for arch in "${targets[@]}"; do
     if "$SCRIPT_DIR/verify-xray-security.sh" "$work/tampered-xray" > "$work/tamper-check.log" 2>&1; then
       fail "Xray security gate accepted changed runtime bytes"
     fi
-    grep -Fq 'binary digest differs from the reviewed upstream asset' "$work/tamper-check.log" \
+    grep -Fq 'binary digest differs from the reviewed proxyscene build' "$work/tamper-check.log" \
       || fail "Xray security gate failed tampered bytes for an unexpected reason"
     rm -- "$work/tampered-xray"
     TEST_LOG_DIR="$work/cache-regressions" "$SCRIPT_DIR/verify-xray-security-test.sh" \
@@ -244,7 +244,7 @@ for arch in "${targets[@]}"; do
       || fail "amd64 version output mismatch: expected '$expected_version_output', got '$actual_version_output'"
   fi
 
-  [[ "$(tr -d '\r\n' < "$bundle_dir/xray-version.txt")" == "$XRAY_VERSION" ]] \
+  [[ "$(tr -d '\r\n' < "$bundle_dir/xray-version.txt")" == "$XRAY_VERSION-proxyscene.1" ]] \
     || fail "$arch bundle Xray marker is not $XRAY_VERSION"
   bundle_manifest_names="$(awk '
     NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ { exit 1 }
@@ -290,7 +290,7 @@ fi
 
 expected_source_top="$(printf '%s\n' \
   LICENSE-GPL-3.0 LICENSE-Xray MODULES.tsv README THIRD_PARTY_LICENSES-Xray \
-  modules source-manifest.sha256 | sort)"
+  build.sh go.mod go.sum modules source-manifest.sha256 | sort)"
 actual_source_top="$(find "$source_root" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
 [[ "$actual_source_top" == "$expected_source_top" ]] \
   || fail "Xray source archive top-level member set is not exact"
@@ -306,10 +306,10 @@ actual_source_files="$(find "$source_root" -type f ! -name source-manifest.sha25
 (cd "$source_root" && sha256sum -c source-manifest.sha256) >/dev/null \
   || fail "Xray source manifest verification failed"
 
-expected_module_dirs="$(awk 'BEGIN { for (i = 0; i < 48; i++) printf "%04d\n", i }')"
+expected_module_dirs="$(awk 'BEGIN { for (i = 0; i < 46; i++) printf "%04d\n", i }')"
 actual_module_dirs="$(find "$source_root/modules" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)"
 [[ "$actual_module_dirs" == "$expected_module_dirs" ]] \
-  || fail "Xray source archive does not contain exactly 48 numbered module directories"
+  || fail "Xray source archive does not contain exactly 46 numbered module directories"
 while IFS= read -r module_index; do
   module_files="$(find "$source_root/modules/$module_index" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
   [[ "$module_files" == $'go.mod\ninfo.json\nsource.zip' ]] \
@@ -337,7 +337,7 @@ awk -F '\t' \
   NR > 2 {
     if ($1 != "dependency") exit 1
   }
-  END { if (NR != 49) exit 1 }
+  END { if (NR != 47) exit 1 }
 ' "$source_root/MODULES.tsv" \
   || fail "Xray source module inventory is invalid"
 
@@ -377,6 +377,9 @@ cmp -- SOURCE-Xray "$source_root/README" \
   || fail "Xray source archive README differs from SOURCE-Xray"
 grep -Fq -- "$XRAY_COMMIT" "$source_root/README" \
   || fail "Xray source archive README is not bound to the reviewed commit"
+for file in go.mod go.sum build.sh; do
+  cmp -- "$SCRIPT_DIR/xray/$file" "$source_root/$file" || fail "Xray rebuild input mismatch: $file"
+done
 cmp -- LICENSE-GPL-3.0 "$source_root/LICENSE-GPL-3.0" \
   || fail "Xray source archive GPL-3.0 text differs from the reviewed copy"
 "$SCRIPT_DIR/generate-xray-third-party-licenses.sh" \

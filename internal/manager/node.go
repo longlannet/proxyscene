@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,19 +90,23 @@ func (a *App) addNodeIndexed(st *Store, raw, name, scope string, urlIndex map[st
 }
 
 func prepareNode(raw string) (preparedNode, error) {
-	prepared, err := prepareStoredNode(raw)
-	if err != nil {
-		return preparedNode{}, err
-	}
-	if err := validateNodeRuntimeCompatibility(prepared.Parsed); err != nil {
-		return preparedNode{}, err
-	}
-	return prepared, nil
+	return prepareNodeLink(raw, parseRuntimeNode)
 }
 
 // Old nodes must remain readable and removable after an Xray upgrade. Validate
 // their syntax here; enforce current runtime support on import and config use.
 func prepareStoredNode(raw string) (preparedNode, error) {
+	return prepareNodeLink(raw, func(raw string) (*parsedNode, error) {
+		// Existing stores may contain formerly accepted duplicate VMess
+		// members. Permit the legacy decoder only for reading stored data.
+		if protocolFromURL(raw) == "vmess" {
+			return parseVMessLink(raw, true)
+		}
+		return parseNode(raw)
+	})
+}
+
+func prepareNodeLink(raw string, parse func(string) (*parsedNode, error)) (preparedNode, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return preparedNode{}, fmt.Errorf("节点链接不能为空")
@@ -111,7 +114,7 @@ func prepareStoredNode(raw string) (preparedNode, error) {
 	if len(raw) > maxNodeURLBytes {
 		return preparedNode{}, fmt.Errorf("节点链接过长，最多 %d 字节", maxNodeURLBytes)
 	}
-	pn, err := parseNode(raw)
+	pn, err := parse(raw)
 	if err != nil {
 		return preparedNode{}, err
 	}
@@ -174,7 +177,9 @@ func (a *App) addPreparedNodeIndexed(st *Store, prepared preparedNode, name, sco
 	if urlIndex != nil {
 		urlIndex[raw] = len(st.Nodes) - 1
 	}
-	if st.DefaultNodeID == "" {
+	// Legacy stores can implicitly follow the first node. Adding a backup
+	// must preserve that choice even if no explicit default ID was saved.
+	if len(st.Nodes) == 1 {
 		st.DefaultNodeID = id
 	}
 	if scope != "" {
@@ -285,16 +290,24 @@ func parseVLESS(raw string) (*parsedNode, error) {
 	if flow != "" && stream["network"] != "raw" {
 		return nil, fmt.Errorf("VLESS flow 当前仅支持 RAW transport")
 	}
-	out := map[string]any{"tag": "", "protocol": "vless", "settings": map[string]any{"vnext": []any{map[string]any{"address": u.Hostname(), "port": port, "users": []any{map[string]any{"id": u.User.Username(), "encryption": encryption, "flow": flow}}}}}, "streamSettings": stream}
+	settings := map[string]any{"address": u.Hostname(), "port": port, "id": u.User.Username(), "encryption": encryption, "flow": flow}
+	out := map[string]any{"tag": "", "protocol": "vless", "settings": settings, "streamSettings": stream}
 	return &parsedNode{Protocol: "vless", Name: sanitizeNodeName(remark(raw, "vless-"+u.Hostname())), EndpointHost: u.Hostname(), EndpointPort: port, Outbound: out}, nil
 }
 
 func parseVMess(raw string) (*parsedNode, error) {
+	return parseVMessLink(raw, false)
+}
+
+func parseVMessLink(raw string, allowLegacy bool) (*parsedNode, error) {
 	payload := payloadAfterScheme(raw)
-	payload = strings.Split(payload, "#")[0]
+	payload, _, _ = strings.Cut(payload, "#")
 	b, err := decodeBase64URL(payload)
 	if err != nil {
 		return nil, fmt.Errorf("VMess payload 不是有效 Base64")
+	}
+	if !allowLegacy && validateUpdateJSON(b) != nil {
+		return nil, fmt.Errorf("VMess payload JSON 无效或包含重复字段")
 	}
 	var v map[string]any
 	if err := json.Unmarshal(b, &v); err != nil {
@@ -406,7 +419,8 @@ func parseVMess(raw string) (*parsedNode, error) {
 	if !validVMessCipher(cipher) {
 		return nil, fmt.Errorf("VMess cipher 无效")
 	}
-	out := map[string]any{"tag": "", "protocol": "vmess", "settings": map[string]any{"vnext": []any{map[string]any{"address": addr, "port": port, "users": []any{map[string]any{"id": id, "alterId": alterID, "security": cipher}}}}}, "streamSettings": stream}
+	settings := map[string]any{"address": addr, "port": port, "id": id, "alterId": alterID, "security": cipher}
+	out := map[string]any{"tag": "", "protocol": "vmess", "settings": settings, "streamSettings": stream}
 	return &parsedNode{Protocol: "vmess", Name: sanitizeNodeName(firstNonEmpty(stringVal(v, "ps"), "vmess-"+addr)), EndpointHost: addr, EndpointPort: port, Outbound: out}, nil
 }
 
@@ -477,7 +491,8 @@ func parseTrojan(raw string) (*parsedNode, error) {
 	if security == "reality" && !transportSupportsReality(stream["network"]) {
 		return nil, fmt.Errorf("该 Trojan REALITY 仅支持 RAW/XHTTP/gRPC transport")
 	}
-	out := map[string]any{"tag": "", "protocol": "trojan", "settings": map[string]any{"servers": []any{map[string]any{"address": u.Hostname(), "port": port, "password": trojanPassword(u)}}}, "streamSettings": stream}
+	settings := map[string]any{"address": u.Hostname(), "port": port, "password": trojanPassword(u)}
+	out := map[string]any{"tag": "", "protocol": "trojan", "settings": settings, "streamSettings": stream}
 	return &parsedNode{Protocol: "trojan", Name: sanitizeNodeName(remark(raw, "trojan-"+u.Hostname())), EndpointHost: u.Hostname(), EndpointPort: port, Outbound: out}, nil
 }
 
@@ -582,7 +597,8 @@ func parseSS(raw string) (*parsedNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{"tag": "", "protocol": "shadowsocks", "settings": map[string]any{"servers": []any{map[string]any{"address": addr, "port": port, "method": method, "password": up[1]}}}}
+	settings := map[string]any{"address": addr, "port": port, "method": method, "password": up[1]}
+	out := map[string]any{"tag": "", "protocol": "shadowsocks", "settings": settings}
 	return &parsedNode{Protocol: "ss", Name: sanitizeNodeName(remark(raw, "ss-"+addr)), EndpointHost: addr, EndpointPort: port, Outbound: out}, nil
 }
 
@@ -1235,10 +1251,14 @@ func (a *App) nodeCommand(args []string) error {
 			if err != nil {
 				return err
 			}
-			return a.commitNodeStoreMutation(st, func(candidate *Store) error {
-				_, err := a.addPreparedNodeIndexed(candidate, prepared, parsed.Name, "default", nil)
+			mode, scope := storeRuntimeSyncNone, ""
+			if parsed.SetDefault || len(st.Nodes) == 0 {
+				mode, scope = storeRuntimeSyncXray, "default"
+			}
+			return a.commitStoreMutation(st, func(candidate *Store) error {
+				_, err := a.addPreparedNodeIndexed(candidate, prepared, parsed.Name, scope, nil)
 				return err
-			})
+			}, mode)
 		})
 	case "import":
 		parsed, err := parseNodeImportCommandArgs(args[1:])
@@ -1291,9 +1311,10 @@ func arg(args []string, i int) string {
 }
 
 type nodeAddCommandArgs struct {
-	Raw       string
-	Name      string
-	FromStdin bool
+	Raw        string
+	Name       string
+	FromStdin  bool
+	SetDefault bool
 }
 
 type nodeSecretCommandArg struct {
@@ -1302,16 +1323,30 @@ type nodeSecretCommandArg struct {
 }
 
 func parseNodeAddCommandArgs(args []string) (nodeAddCommandArgs, error) {
-	if len(args) == 0 {
-		return nodeAddCommandArgs{}, fmt.Errorf("节点链接必须通过标准输入提供：node add --stdin [备注]")
+	var parsed nodeAddCommandArgs
+	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		option := args[0]
+		args = args[1:]
+		if option == "--" {
+			break
+		}
+		switch {
+		case option == "--stdin" && !parsed.FromStdin:
+			parsed.FromStdin = true
+		case option == "--set-default" && !parsed.SetDefault:
+			parsed.SetDefault = true
+		default:
+			return nodeAddCommandArgs{}, fmt.Errorf("node add 选项未知或重复，请使用 node add --stdin [--set-default] [备注]")
+		}
 	}
-	if args[0] != "--stdin" {
-		return nodeAddCommandArgs{}, fmt.Errorf("node add 不接受节点链接位置参数（避免凭据出现在进程 argv）；请使用 node add --stdin [备注]")
+	if !parsed.FromStdin {
+		return nodeAddCommandArgs{}, fmt.Errorf("node add 不接受节点链接位置参数（避免凭据出现在进程 argv）；请使用 node add --stdin [--set-default] [备注]")
 	}
-	if len(args) > 2 {
+	if len(args) > 1 {
 		return nodeAddCommandArgs{}, fmt.Errorf("node add --stdin 最多接受一个备注参数")
 	}
-	return nodeAddCommandArgs{Name: arg(args, 1), FromStdin: true}, nil
+	parsed.Name = arg(args, 0)
+	return parsed, nil
 }
 
 func parseNodeImportCommandArgs(args []string) (nodeSecretCommandArg, error) {
@@ -1506,14 +1541,7 @@ func (a *App) importSubscriptionWithLock(sub string) error {
 	if err != nil {
 		return err
 	}
-	return a.withStoreLock(func() error {
-		st, err := a.loadStore()
-		if err != nil {
-			return err
-		}
-		if st.Generation != snapshot.Generation || !slices.Equal(st.Subscriptions, snapshot.Subscriptions) {
-			return fmt.Errorf("下载期间状态发生变化，本次导入未提交，请重试")
-		}
+	return a.withSubscriptionSnapshot(snapshot, func(st *Store) error {
 		return a.mergePreparedSubscription(st, prepared)
 	})
 }
@@ -1540,15 +1568,29 @@ func containsString(values []string, want string) bool {
 }
 
 func (a *App) runSpeedTests(nodes []Node) ([]SpeedResult, error) {
+	workers, err := nodeProbeWorkerCount()
+	if err != nil {
+		return nil, err
+	}
 	signalCtx, stop := nodeProbeSignalContext()
 	defer stop()
 	ctx, cancel := context.WithTimeout(signalCtx, nodeProbeBatchTimeout)
 	defer cancel()
-	return runNodeProbeBatch(ctx, nodes, a.probeNode)
+	started := time.Now()
+	if err := a.validateNodeProbeBatch(ctx); err != nil {
+		return nil, fmt.Errorf("节点测试准备失败，未保存结果或切换节点：%w", err)
+	}
+	results, err := runNodeProbeBatch(ctx, nodes, workers, a.probeNode)
+	// Use one timestamp for the whole batch, including nodes queued behind
+	// slow requests. A late worker must not overwrite a newer batch.
+	for i := range results {
+		results[i].TestedAt = started
+	}
+	return results, err
 }
 
 func runSpeedTestsWith(nodes []Node, test func(Node) error) []SpeedResult {
-	return runNodeProbes(context.Background(), nodes, func(_ context.Context, n Node) (time.Duration, error) {
+	return runNodeProbes(context.Background(), nodes, nodeProbeConcurrency, func(_ context.Context, n Node) (time.Duration, error) {
 		start := time.Now()
 		err := test(n)
 		return time.Since(start), err
@@ -1568,38 +1610,31 @@ func printSpeedResults(nodes []Node, results []SpeedResult) {
 	}
 }
 
-// mergeSpeedResults only accepts a result when both the node ID and RawURL
-// still match the lock-free snapshot. Concurrent replacements cannot inherit a
-// stale result merely by reusing an ID.
+// A stale probe owns neither the saved result nor the current selection.
+// Changes during an unlocked probe can include a later test of the same URL.
 func mergeSpeedResults(st *Store, snapshot []Node, results []SpeedResult) map[string]SpeedResult {
 	normalizeStore(st)
-	snapshotURLs := make(map[string]string, len(snapshot))
-	resultByID := make(map[string]SpeedResult, len(results))
-	for i, node := range snapshot {
-		snapshotURLs[node.ID] = node.RawURL
-		if i < len(results) && results[i].NodeID == node.ID {
-			resultByID[node.ID] = results[i]
-		}
-	}
-	current := map[string]bool{}
-	fresh := make(map[string]SpeedResult, len(results))
-	for _, n := range st.Nodes {
-		current[n.ID] = true
-		if raw, ok := snapshotURLs[n.ID]; ok {
-			if raw != n.RawURL {
-				delete(st.SpeedResults, n.ID)
-				continue
-			}
-			if result, ok := resultByID[n.ID]; ok {
-				st.SpeedResults[n.ID] = result
-				fresh[n.ID] = result
-			}
-		}
+	current := make(map[string]*Node, len(st.Nodes))
+	for i := range st.Nodes {
+		current[st.Nodes[i].ID] = &st.Nodes[i]
 	}
 	for id := range st.SpeedResults {
-		if !current[id] {
+		if current[id] == nil {
 			delete(st.SpeedResults, id)
 		}
+	}
+	fresh := make(map[string]SpeedResult, len(results))
+	for i, old := range snapshot {
+		now := current[old.ID]
+		if now == nil || i >= len(results) || results[i].NodeID != old.ID || now.RawURL != old.RawURL ||
+			!now.CreatedAt.Equal(old.CreatedAt) || !now.UpdatedAt.Equal(old.UpdatedAt) {
+			continue
+		}
+		if saved, ok := st.SpeedResults[old.ID]; ok && !results[i].TestedAt.After(saved.TestedAt) {
+			continue
+		}
+		st.SpeedResults[old.ID] = results[i]
+		fresh[old.ID] = results[i]
 	}
 	return fresh
 }
@@ -1640,7 +1675,9 @@ func (a *App) speedTestWithLock() error {
 			return err
 		}
 		return a.commitStoreMutation(st, func(candidate *Store) error {
-			mergeSpeedResults(candidate, nodes, results)
+			if len(mergeSpeedResults(candidate, nodes, results)) == 0 {
+				return fmt.Errorf("节点或测速结果已变化，本次测试未提交，请重试")
+			}
 			return nil
 		}, storeRuntimeSyncNone)
 	})

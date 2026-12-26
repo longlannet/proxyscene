@@ -227,7 +227,7 @@ func TestEnabledDevAutoUserIsResolvedAndPersistedForBoot(t *testing.T) {
 	devReadNPMConfig = func(_ string, _ *persistedUserIdentity, key string) (*string, error) {
 		return cloneStringPointer(values[key]), nil
 	}
-	devMutateNPMConfig = func(_ string, _ *persistedUserIdentity, key string, expected, desired *string) error {
+	devMutateNPMConfig = func(_ *runtimeUserFiles, _ string, _ *persistedUserIdentity, key string, expected, desired *string) error {
 		if !optionalStringsEqual(values[key], expected) {
 			return errors.New("fixture npm compare-and-swap mismatch")
 		}

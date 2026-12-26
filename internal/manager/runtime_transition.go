@@ -117,7 +117,16 @@ func (a *App) writeRuntimeTransition(r *runtimeTransitionRecord) error {
 	if err := a.validateRuntimeTransition(r); err != nil {
 		return err
 	}
-	b, err := json.Marshal(r)
+	// The probe URL may contain credentials. Recovery never performs probes.
+	// Redact a copy on every write, including progress updates of older records.
+	record := *r
+	if r.Resources != nil {
+		resources := *r.Resources
+		resources.BeforeConfig.TestURL = defaultTestURL
+		resources.CandidateConfig.TestURL = defaultTestURL
+		record.Resources = &resources
+	}
+	b, err := json.Marshal(&record)
 	if err != nil {
 		return err
 	}
@@ -220,6 +229,14 @@ func (a *App) validateRuntimeTransition(r *runtimeTransitionRecord) error {
 			}
 		} else if !slices.Contains(r.Resources.Scenes, Scene(step.Name)) {
 			return fmt.Errorf("运行事务步骤不在资源计划中")
+		}
+	}
+	if pending := r.Resources.PendingUserFile; pending != nil {
+		found := slices.ContainsFunc(r.Steps, func(step runtimeTransitionStep) bool {
+			return step.Name == string(pending.Scene) && step.Started && !step.Restored
+		})
+		if !found || r.Phase != "applying" && r.Phase != "compensating" {
+			return fmt.Errorf("用户配置隔离记录缺少未完成的运行步骤")
 		}
 	}
 	return nil
@@ -411,6 +428,16 @@ func (a *App) executeRuntimeStep(p *runtimeMutationPlan, name string) error {
 		return runtimeApplyCore(p.candidateApp, p.record.Core)
 	}
 	scene := Scene(name)
+	if scene == SceneGlobal {
+		if p.record.Candidate.SceneEnabled[scene] {
+			return p.candidateApp.applyGlobalWithPlan(p.record.Resources.Global)
+		}
+		return p.candidateApp.restoreGlobalWithPlan(p.record.Resources.Global)
+	}
+	if scene == SceneDev || scene == SceneTelegram {
+		p.candidateApp.userFiles = &runtimeUserFiles{p.record.Resources, func() error { return a.writeRuntimeTransition(p.record) }}
+		defer func() { p.candidateApp.userFiles = nil }()
+	}
 	if scene == SceneTelegram {
 		if p.record.Candidate.SceneEnabled[scene] {
 			_, err := p.candidateApp.applyTelegramPlan(p.execution, p.telegram)
@@ -457,11 +484,36 @@ func (a *App) commitPlannedStoreMutation(st *Store, mutate func(*Store) error, m
 		if err := a.validateRuntimeStoreUnchanged(r); err != nil {
 			return errors.Join(err, a.compensateRuntimeTransition(r))
 		}
+		if r.Steps[i].Name == string(SceneGlobal) {
+			// Starting the core can leave time for an operator to edit either
+			// file since preflight. Reject drift before beginning this step.
+			observed, err := captureRuntimeGlobal(p.beforeApp, p.candidateApp, r.Candidate.SceneEnabled[SceneGlobal])
+			if err != nil {
+				return errors.Join(err, a.compensateRuntimeTransition(r))
+			}
+			if !reflect.DeepEqual(observed, r.Resources.Global) {
+				return errors.Join(errGlobalPlanChanged, a.compensateRuntimeTransition(r))
+			}
+		}
+		if r.Steps[i].Name == string(SceneDev) {
+			observed, err := captureRuntimeDev(p.beforeApp, p.candidateApp, r.Candidate.SceneEnabled[SceneDev])
+			if err != nil {
+				return errors.Join(err, a.compensateRuntimeTransition(r))
+			}
+			if !reflect.DeepEqual(observed, r.Resources.Dev) {
+				return errors.Join(errDevPlanChanged, a.compensateRuntimeTransition(r))
+			}
+		}
 		r.Steps[i].Started = true
 		if err := a.writeRuntimeTransition(r); err != nil {
 			return errors.Join(err, a.compensateRuntimeTransition(r))
 		}
 		if err := a.executeRuntimeStep(p, r.Steps[i].Name); err != nil {
+			if r.Steps[i].Name == string(SceneGlobal) && errors.Is(err, errGlobalPlanChanged) ||
+				r.Steps[i].Name == string(SceneDev) && errors.Is(err, errDevPlanUnstarted) {
+				// The step rechecked the fixed baseline and made no writes.
+				r.Steps[i].Restored = true
+			}
 			// A timed-out systemctl client does not cancel the systemd job.
 			// Keep the fixed plan until recovery can prove the service is stable.
 			if errors.Is(err, errSystemdRestartUnsettled) {

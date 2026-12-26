@@ -8,6 +8,7 @@ import (
 )
 
 type App struct {
+	userFiles          *runtimeUserFiles
 	cfg                Config
 	runtimeStoreCommit *runtimeTransitionRecord
 }
@@ -73,12 +74,14 @@ func (a *App) help() {
 	fmt.Println("  proxyscene global on|off           显式开启/关闭全局代理")
 	fmt.Println("  proxyscene node                    打开节点管理菜单")
 	fmt.Println("  proxyscene node list               查看节点")
-	fmt.Println("  proxyscene node add --stdin [备注]  从标准输入读取节点链接")
+	fmt.Println("  proxyscene node add --stdin [--set-default] [备注]  添加节点，首个节点自动设为默认")
 	fmt.Println("  proxyscene node import --stdin      从标准输入读取订阅链接")
 	fmt.Println("  proxyscene subscription             打开订阅管理菜单")
 	fmt.Println("  proxyscene subscription list        查看订阅列表（隐藏链接凭据）")
 	fmt.Println("  proxyscene subscription update <序号或ID>  更新单个订阅")
 	fmt.Println("  proxyscene subscription update --all      更新全部订阅")
+	fmt.Println("  proxyscene subscription replace <序号或ID> --stdin  从标准输入更换订阅链接并更新")
+	fmt.Println("  proxyscene subscription remove <序号或ID>  取消订阅并保留节点")
 	fmt.Println("  proxyscene subscription adopt <序号或ID> <节点ID...>  关联旧节点到订阅")
 	fmt.Println("  proxyscene node rename '节点ID' '新备注'")
 	fmt.Println("  proxyscene node remove '节点ID'      删除节点（别名：delete）")
@@ -195,6 +198,9 @@ func (a *App) installPrepared(raw string) error {
 			return err
 		}
 		return a.withHostAndStoreLocksAfterInstallLock(func() error {
+			if err := a.requireSettledRuntime(); err != nil {
+				return err
+			}
 			if installerHandoff {
 				if err := a.validateInstallationOwnership(); err != nil {
 					return err
@@ -289,6 +295,13 @@ func onOff(v bool) string {
 }
 
 func (a *App) status() error {
+	pending, err := a.hasRuntimeTransition()
+	if err != nil {
+		return err
+	}
+	if pending {
+		fmt.Println("警告：运行事务尚未完成，下方为磁盘状态，可能与实际运行情况不同。请执行 proxyscene recover")
+	}
 	st, err := a.loadStore()
 	if err != nil {
 		return err

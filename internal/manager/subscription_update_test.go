@@ -19,17 +19,24 @@ import (
 	"time"
 )
 
-func subscriptionUpdateFixture(t *testing.T, urls ...string) (*App, *Store) {
+func withTemporaryNodeLocks(t *testing.T) {
 	t.Helper()
-	a := testApp(t)
 	oldOwnership, oldHost, oldInstall := hostOwnershipPath, hostLockPath, installLockPath
 	root := t.TempDir()
 	hostOwnershipPath = filepath.Join(root, "host.json")
 	hostLockPath = filepath.Join(root, "host.lock")
 	installLockPath = filepath.Join(root, "install.lock")
-	oldRun, oldOutput := systemctlRun, systemctlOutput
 	t.Cleanup(func() {
 		hostOwnershipPath, hostLockPath, installLockPath = oldOwnership, oldHost, oldInstall
+	})
+}
+
+func subscriptionUpdateFixture(t *testing.T, urls ...string) (*App, *Store) {
+	t.Helper()
+	a := testApp(t)
+	withTemporaryNodeLocks(t)
+	oldRun, oldOutput := systemctlRun, systemctlOutput
+	t.Cleanup(func() {
 		systemctlRun, systemctlOutput = oldRun, oldOutput
 	})
 	systemctlRun = func(string, ...string) error { t.Fatal("subscription update invoked systemctl"); return nil }

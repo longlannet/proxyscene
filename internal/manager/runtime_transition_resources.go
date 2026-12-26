@@ -14,6 +14,7 @@ import (
 // resource step starts. Paths are always derived from its validated locators
 // and identities; a recovery record cannot nominate an arbitrary file.
 type runtimeResourceSnapshot struct {
+	PendingUserFile *runtimeUserFileClaim     `json:"pending_user_file,omitempty"`
 	BeforeConfig    Config                    `json:"before_config"`
 	CandidateConfig Config                    `json:"candidate_config"`
 	Scenes          []Scene                   `json:"scenes"`
@@ -42,9 +43,18 @@ type runtimeDevResource struct {
 	Users  []runtimeDevUserResource `json:"users"`
 }
 
+// Release is the only valid result of a forward dev off (or user switch).
+// Keep duplicates and order, including values added by the user after dev on.
+type runtimeDevRelease struct {
+	GitHTTPProxy  []string `json:"git_http_proxy"`
+	GitHTTPSProxy []string `json:"git_https_proxy"`
+	NPMProxy      *string  `json:"npm_proxy,omitempty"`
+	NPMHTTPSProxy *string  `json:"npm_https_proxy,omitempty"`
+}
 type runtimeDevUserResource struct {
-	Values       *devProxyBackup `json:"values"`
-	AllowedProxy string          `json:"allowed_proxy"`
+	Release      *runtimeDevRelease `json:"release,omitempty"`
+	Values       *devProxyBackup    `json:"values"`
+	AllowedProxy string             `json:"allowed_proxy"`
 }
 
 type runtimeTelegramResources struct {
@@ -209,9 +219,15 @@ func compensateRuntimeResources(snapshot *runtimeResourceSnapshot, startedScenes
 		case SceneGlobal:
 			err = compensateRuntimeGlobal(NewApp(snapshot.BeforeConfig), snapshot.Global)
 		case SceneDev:
-			err = compensateRuntimeDev(NewApp(snapshot.BeforeConfig), snapshot.Dev)
+			app := NewApp(snapshot.BeforeConfig)
+			app.userFiles = &runtimeUserFiles{snapshot, func() error { return runtimeCheckpoint(checkpoint) }}
+			if err = app.userFiles.settle(SceneDev); err == nil {
+				err = compensateRuntimeDev(app, snapshot.Dev)
+			}
 		case SceneTelegram:
-			err = compensateRuntimeTelegram(NewApp(snapshot.BeforeConfig), snapshot.Telegram, checkpoint...)
+			app := NewApp(snapshot.BeforeConfig)
+			app.userFiles = &runtimeUserFiles{snapshot, func() error { return runtimeCheckpoint(checkpoint) }}
+			err = compensateRuntimeTelegram(app, snapshot.Telegram, checkpoint...)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("补偿%s资源失败：%w", sceneName(scene), err))
@@ -417,7 +433,10 @@ func validateRuntimeResources(snapshot *runtimeResourceSnapshot) error {
 	if err := validateRuntimeDev(snapshot.Dev); err != nil {
 		return err
 	}
-	return validateRuntimeTelegram(snapshot.Telegram)
+	if err := validateRuntimeTelegram(snapshot.Telegram); err != nil {
+		return err
+	}
+	return snapshot.validateUserFileClaim()
 }
 
 func validateRuntimeArtifact(state runtimeArtifactState) error {
@@ -428,6 +447,35 @@ func validateRuntimeArtifact(state runtimeArtifactState) error {
 		return errors.New("缺失运行资源文件携带内容或元数据")
 	}
 	return nil
+}
+
+var errDevPlanChanged = errors.New("开发代理配置在规划后变化，拒绝覆盖")
+var errDevPlanUnstarted = errors.New("开发代理未开始修改用户配置")
+
+func (a *App) plannedDevUser(user string) *runtimeDevUserResource {
+	if a.userFiles == nil || a.userFiles.resources.Dev == nil {
+		return nil
+	}
+	for i := range a.userFiles.resources.Dev.Users {
+		item := &a.userFiles.resources.Dev.Users[i]
+		if item.Values.User == user {
+			return item
+		}
+	}
+	return nil
+}
+
+// A fresh lookup during execution may notice a concurrent edit. It must never
+// replace the rollback baseline captured before the runtime plan was sealed.
+func (a *App) recordDevOwnership(backup *devProxyBackup) error {
+	if a.userFiles != nil {
+		item := a.plannedDevUser(backup.User)
+		if item == nil || item.Release != nil || item.Values.GitManaged != backup.GitManaged || item.Values.NPMManaged != backup.NPMManaged ||
+			!runtimeDevOwnershipMatches(backup, *item, runtimeDevOriginalFor(a.userFiles.resources.Dev, *item)) {
+			return errDevPlanChanged
+		}
+	}
+	return a.writeDevBackup(backup)
 }
 
 func captureRuntimeDev(beforeApp, candidateApp *App, enabled bool) (*runtimeDevResource, error) {
@@ -487,7 +535,11 @@ func captureRuntimeDev(beforeApp, candidateApp *App, enabled bool) (*runtimeDevR
 		if err != nil {
 			return nil, err
 		}
-		result.Users = append(result.Users, runtimeDevUserResource{Values: values, AllowedProxy: candidateApp.cfg.HTTPAddr(SceneDev)})
+		item := runtimeDevUserResource{Values: values, AllowedProxy: candidateApp.cfg.HTTPAddr(SceneDev)}
+		if user != candidateUser {
+			item.Release = runtimeDevReleaseFor(values, before)
+		}
+		result.Users = append(result.Users, item)
 	}
 	return result, validateRuntimeDev(result)
 }
@@ -515,6 +567,11 @@ func validateRuntimeDev(snapshot *runtimeDevResource) error {
 		if seen[item.Values.User] || item.Values.ApplyRollback != nil || devRestoreStarted(item.Values) || item.AllowedProxy == "" {
 			return errors.New("开发代理 before-image重复或含待完成计划")
 		}
+		if item.Release != nil {
+			if snapshot.Before == nil || snapshot.Before.User != item.Values.User || !reflect.DeepEqual(item.Release, runtimeDevReleaseFor(item.Values, snapshot.Before)) {
+				return errors.New("开发代理释放结果与事务原值不符")
+			}
+		}
 		seen[item.Values.User] = true
 		if err := validateDevProxyValue("candidate proxy", &item.AllowedProxy); err != nil {
 			return err
@@ -536,11 +593,22 @@ func runtimeDevOriginalFor(snapshot *runtimeDevResource, item runtimeDevUserReso
 	return item.Values
 }
 
-func runtimeDevGitAllowed(current, before, original []string, proxy string) bool {
-	return slices.Equal(current, before) || slices.Equal(current, original) || slices.Equal(current, []string{proxy})
+func runtimeDevReleaseFor(values, original *devProxyBackup) *runtimeDevRelease {
+	http := managedDevProxyValues(original, true)
+	https := managedDevProxyValues(original, false)
+	return &runtimeDevRelease{
+		GitHTTPProxy:  desiredGitProxyValues(original.GitHTTPProxy, values.GitHTTPProxy, http),
+		GitHTTPSProxy: desiredGitProxyValues(original.GitHTTPSProxy, values.GitHTTPSProxy, https),
+		NPMProxy:      cloneStringPointer(runtimeDevNPMRestoreDesired(values.NPMProxy, original.NPMProxy, http)),
+		NPMHTTPSProxy: cloneStringPointer(runtimeDevNPMRestoreDesired(values.NPMHTTPSProxy, original.NPMHTTPSProxy, https)),
+	}
 }
-func runtimeDevNPMAllowed(current, before, original *string, proxy string) bool {
-	return optionalStringsEqual(current, before) || optionalStringsEqual(current, original) || optionalStringsEqual(current, &proxy)
+
+func (item runtimeDevUserResource) gitAllowed(current, before, released []string) bool {
+	return slices.Equal(current, before) || slices.Equal(current, released) || item.Release == nil && slices.Equal(current, []string{item.AllowedProxy})
+}
+func (item runtimeDevUserResource) npmAllowed(current, before, released *string) bool {
+	return optionalStringsEqual(current, before) || optionalStringsEqual(current, released) || item.Release == nil && optionalStringsEqual(current, &item.AllowedProxy)
 }
 
 // Ownership identity and initial originals are immutable across a transaction.
@@ -549,9 +617,9 @@ func runtimeDevOwnershipMatches(current *devProxyBackup, item runtimeDevUserReso
 	if current.User != item.Values.User || !samePersistedUserIdentity(current.Identity, item.Values.Identity) || current.GitManaged && !item.Values.GitManaged || current.NPMManaged && !item.Values.NPMManaged || current.GitManaged && current.GitConfigLocation != item.Values.GitConfigLocation {
 		return false
 	}
-	allowedManaged := append(managedDevProxyValues(original, true, ""), managedDevProxyValues(original, false, "")...)
+	allowedManaged := append(managedDevProxyValues(original, true), managedDevProxyValues(original, false)...)
 	allowedManaged = appendUniqueString(allowedManaged, item.AllowedProxy)
-	for _, proxy := range append(managedDevProxyValues(current, true, ""), managedDevProxyValues(current, false, "")...) {
+	for _, proxy := range append(managedDevProxyValues(current, true), managedDevProxyValues(current, false)...) {
 		if !containsString(allowedManaged, proxy) {
 			return false
 		}
@@ -610,8 +678,20 @@ func compensateRuntimeDev(app *App, snapshot *runtimeDevResource) error {
 		item := snapshot.Users[i]
 		values := item.Values
 		original := runtimeDevOriginalFor(snapshot, item)
-		if err := verifyDevUserIdentity(values.User, values.Identity); err != nil {
+		released := item.Release
+		if released == nil {
+			// Earlier receipts have no explicit release image. They still
+			// contain the exact input values and recorded managed history.
+			released = runtimeDevReleaseFor(values, original)
+		}
+		identity, err := verifyPersistedUserIdentity(values.User, values.Identity, devLookupUserIdentity)
+		if err != nil {
 			return err
+		}
+		if app.userFiles != nil && values.GitManaged {
+			if err := devReleaseAbandonedGitLock(values, identity); err != nil {
+				return err
+			}
 		}
 		live, err := app.loadDevBackup()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -643,7 +723,7 @@ func compensateRuntimeDev(app *App, snapshot *runtimeDevResource) error {
 				if !runtimeDevRollbackMatches(live.ApplyRollback, values) {
 					return errors.New("开发代理当前apply rollback不是本事务before-image")
 				}
-				if err := runtimeValidateDevInverse(live.ApplyRollback, values, original, item.AllowedProxy); err != nil {
+				if err := runtimeValidateDevInverse(live.ApplyRollback, item, released); err != nil {
 					return err
 				}
 				if err := app.resumeDevApplyRollback(live); err != nil {
@@ -655,22 +735,22 @@ func compensateRuntimeDev(app *App, snapshot *runtimeDevResource) error {
 				// Complete them without resetting Phase/Next; then create a new inverse.
 				for _, pair := range []struct {
 					plan             *devGitRestorePlan
-					before, original []string
-				}{{live.GitHTTPRestore, values.GitHTTPProxy, original.GitHTTPProxy}, {live.GitHTTPSRestore, values.GitHTTPSProxy, original.GitHTTPSProxy}} {
-					if pair.plan != nil && (!runtimeDevGitAllowed(pair.plan.Before, pair.before, pair.original, item.AllowedProxy) || !slices.Equal(pair.plan.Desired, desiredGitProxyValues(pair.original, pair.plan.Before, append(managedDevProxyValues(live, true, item.AllowedProxy), managedDevProxyValues(live, false, item.AllowedProxy)...)))) {
+					before, released []string
+				}{{live.GitHTTPRestore, values.GitHTTPProxy, released.GitHTTPProxy}, {live.GitHTTPSRestore, values.GitHTTPSProxy, released.GitHTTPSProxy}} {
+					if pair.plan != nil && (!slices.Equal(pair.plan.Before, pair.before) || !slices.Equal(pair.plan.Desired, pair.released)) {
 						return errors.New("开发代理最终恢复计划超出事务范围")
 					}
 				}
 				for _, pair := range []struct {
 					plan             *devNPMRestorePlan
-					before, original *string
-				}{{live.NPMProxyRestore, values.NPMProxy, original.NPMProxy}, {live.NPMHTTPSRestore, values.NPMHTTPSProxy, original.NPMHTTPSProxy}} {
-					if pair.plan != nil && (!runtimeDevNPMAllowed(pair.plan.Before, pair.before, pair.original, item.AllowedProxy) || !optionalStringsEqual(pair.plan.Desired, runtimeDevNPMRestoreDesired(pair.plan.Before, pair.original, append(managedDevProxyValues(live, true, item.AllowedProxy), managedDevProxyValues(live, false, item.AllowedProxy)...)))) {
+					before, released *string
+				}{{live.NPMProxyRestore, values.NPMProxy, released.NPMProxy}, {live.NPMHTTPSRestore, values.NPMHTTPSProxy, released.NPMHTTPSProxy}} {
+					if pair.plan != nil && (!optionalStringsEqual(pair.plan.Before, pair.before) || !optionalStringsEqual(pair.plan.Desired, pair.released)) {
 						return errors.New("开发代理最终恢复计划超出事务范围")
 					}
 				}
-				managedHTTP := managedDevProxyValues(live, true, item.AllowedProxy)
-				managedHTTPS := managedDevProxyValues(live, false, item.AllowedProxy)
+				managedHTTP := managedDevProxyValues(original, true)
+				managedHTTPS := managedDevProxyValues(original, false)
 				if live.GitManaged {
 					if err := app.restoreDevGitProxy(live, "http.proxy", live.GitHTTPProxy, managedHTTP, &live.GitHTTPRestore); err != nil {
 						return err
@@ -699,7 +779,7 @@ func compensateRuntimeDev(app *App, snapshot *runtimeDevResource) error {
 		if err != nil {
 			return err
 		}
-		if !runtimeDevGitAllowed(current.GitHTTPProxy, values.GitHTTPProxy, original.GitHTTPProxy, item.AllowedProxy) || !runtimeDevGitAllowed(current.GitHTTPSProxy, values.GitHTTPSProxy, original.GitHTTPSProxy, item.AllowedProxy) || !runtimeDevNPMAllowed(current.NPMProxy, values.NPMProxy, original.NPMProxy, item.AllowedProxy) || !runtimeDevNPMAllowed(current.NPMHTTPSProxy, values.NPMHTTPSProxy, original.NPMHTTPSProxy, item.AllowedProxy) {
+		if !item.gitAllowed(current.GitHTTPProxy, values.GitHTTPProxy, released.GitHTTPProxy) || !item.gitAllowed(current.GitHTTPSProxy, values.GitHTTPSProxy, released.GitHTTPSProxy) || !item.npmAllowed(current.NPMProxy, values.NPMProxy, released.NPMProxy) || !item.npmAllowed(current.NPMHTTPSProxy, values.NPMHTTPSProxy, released.NPMHTTPSProxy) {
 			return errors.New("开发代理实际代理值已在事务外修改，保留恢复记录")
 		}
 		changed := !slices.Equal(current.GitHTTPProxy, values.GitHTTPProxy) || !slices.Equal(current.GitHTTPSProxy, values.GitHTTPSProxy) || !optionalStringsEqual(current.NPMProxy, values.NPMProxy) || !optionalStringsEqual(current.NPMHTTPSProxy, values.NPMHTTPSProxy)
@@ -754,20 +834,21 @@ func compensateRuntimeDev(app *App, snapshot *runtimeDevResource) error {
 	return nil
 }
 
-func runtimeValidateDevInverse(rollback *devApplyRollback, values, original *devProxyBackup, proxy string) error {
+func runtimeValidateDevInverse(rollback *devApplyRollback, item runtimeDevUserResource, released *runtimeDevRelease) error {
+	values := item.Values
 	for _, pair := range []struct {
 		plan             *devGitRestorePlan
-		before, original []string
-	}{{rollback.GitHTTPRestore, values.GitHTTPProxy, original.GitHTTPProxy}, {rollback.GitHTTPSRestore, values.GitHTTPSProxy, original.GitHTTPSProxy}} {
-		if pair.plan != nil && (!runtimeDevGitAllowed(pair.plan.Before, pair.before, pair.original, proxy) || !slices.Equal(pair.plan.Desired, pair.before)) {
+		before, released []string
+	}{{rollback.GitHTTPRestore, values.GitHTTPProxy, released.GitHTTPProxy}, {rollback.GitHTTPSRestore, values.GitHTTPSProxy, released.GitHTTPSProxy}} {
+		if pair.plan != nil && (!item.gitAllowed(pair.plan.Before, pair.before, pair.released) || !slices.Equal(pair.plan.Desired, pair.before)) {
 			return errors.New("开发代理反向Git恢复计划超出事务范围")
 		}
 	}
 	for _, pair := range []struct {
 		plan             *devNPMRestorePlan
-		before, original *string
-	}{{rollback.NPMProxyRestore, values.NPMProxy, original.NPMProxy}, {rollback.NPMHTTPSRestore, values.NPMHTTPSProxy, original.NPMHTTPSProxy}} {
-		if pair.plan != nil && (!runtimeDevNPMAllowed(pair.plan.Before, pair.before, pair.original, proxy) || !optionalStringsEqual(pair.plan.Desired, pair.before)) {
+		before, released *string
+	}{{rollback.NPMProxyRestore, values.NPMProxy, released.NPMProxy}, {rollback.NPMHTTPSRestore, values.NPMHTTPSProxy, released.NPMHTTPSProxy}} {
+		if pair.plan != nil && (!item.npmAllowed(pair.plan.Before, pair.before, pair.released) || !optionalStringsEqual(pair.plan.Desired, pair.before)) {
 			return errors.New("开发代理反向npm恢复计划超出事务范围")
 		}
 	}

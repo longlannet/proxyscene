@@ -39,15 +39,15 @@ const (
 // These options are passed only by local integration fixtures. User input and
 // environment variables cannot select a different executable or TLS policy.
 type nodeProbeOptions struct {
-	targetURL        string
-	tlsConfig        *tls.Config
-	allowLocalTarget bool
-	startupTimeout   time.Duration
-	requestTimeout   time.Duration
-	tempRoot         string
-	openCoreForTest  func() (*os.File, error)
-	identityForTest  *localUserIdentity
-	onStartedForTest func(pid int, dir string)
+	targetURL          string
+	tlsConfig          *tls.Config
+	allowLocalTarget   bool
+	startupTimeout     time.Duration
+	requestTimeout     time.Duration
+	tempRoot           string
+	openCoreForTest    func() (*os.File, error)
+	identityForTest    *localUserIdentity
+	onListeningForTest func(pid int, dir string)
 }
 
 func nodeProbeURL(raw string, allowLocal bool) (*url.URL, error) {
@@ -72,6 +72,22 @@ func nodeProbeURL(raw string, allowLocal bool) (*url.URL, error) {
 		}
 	}
 	return u, nil
+}
+
+// Report common setup errors once instead of recording every node as down.
+// Each worker still validates the executable and identity at launch, since
+// the batch runs without the installation lock.
+func (a *App) validateNodeProbeBatch(ctx context.Context) error {
+	if _, err := nodeProbeURL(a.cfg.TestURL, false); err != nil {
+		return err
+	}
+	core, err := a.openNodeProbeCore()
+	if err != nil {
+		return fmt.Errorf("无法验证用于节点测试的 Xray 核心")
+	}
+	defer core.Close()
+	_, err = a.nodeProbeIdentity(ctx, nil)
+	return err
 }
 
 func (a *App) probeNode(ctx context.Context, n Node) (time.Duration, error) {
@@ -187,14 +203,16 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 		}
 		<-done
 	}()
-	if opts.onStartedForTest != nil {
-		opts.onStartedForTest(cmd.Process.Pid, dir)
-	}
 	startupCtx, startupCancel := context.WithTimeout(ctx, startup)
 	err = waitNodeProbeListener(startupCtx, cmd.Process.Pid, port, done)
 	startupCancel()
 	if err != nil {
 		return 0, err
+	}
+	// /proc can still expose the parent argv and environment immediately
+	// after Start. Inspect the child only after it owns its listener.
+	if opts.onListeningForTest != nil {
+		opts.onListeningForTest(cmd.Process.Pid, dir)
 	}
 	proxyURL := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", itoa(port)), User: url.UserPassword("probe", password)}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -376,11 +394,24 @@ func nodeProbeOwnsListener(pid, port int) bool {
 	return false
 }
 
-func runNodeProbes(ctx context.Context, nodes []Node, probe func(context.Context, Node) (time.Duration, error)) []SpeedResult {
+func nodeProbeWorkerCount() (int, error) {
+	const key = "PROXYSCENE_PROBE_CONCURRENCY"
+	raw, set := os.LookupEnv(key)
+	if !set {
+		return nodeProbeConcurrency, nil
+	}
+	workers, err := strconv.Atoi(raw)
+	if err != nil || workers < 1 || workers > nodeProbeConcurrency || raw != strconv.Itoa(workers) {
+		return 0, fmt.Errorf("%s 必须为 1 到 %d 之间的整数", key, nodeProbeConcurrency)
+	}
+	return workers, nil
+}
+
+func runNodeProbes(ctx context.Context, nodes []Node, workers int, probe func(context.Context, Node) (time.Duration, error)) []SpeedResult {
 	results := make([]SpeedResult, len(nodes))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for worker := 0; worker < nodeProbeConcurrency; worker++ {
+	for range min(workers, len(nodes)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -478,8 +509,8 @@ func startNodeProbeProcess(cmd *exec.Cmd, cancel context.CancelFunc) (<-chan str
 	return done, nil
 }
 
-func runNodeProbeBatch(ctx context.Context, nodes []Node, probe func(context.Context, Node) (time.Duration, error)) ([]SpeedResult, error) {
-	results := runNodeProbes(ctx, nodes, probe)
+func runNodeProbeBatch(ctx context.Context, nodes []Node, workers int, probe func(context.Context, Node) (time.Duration, error)) ([]SpeedResult, error) {
+	results := runNodeProbes(ctx, nodes, workers, probe)
 	if err := ctx.Err(); err != nil {
 		return results, fmt.Errorf("节点测试已取消或总预算耗尽，未保存结果或切换节点：%w", err)
 	}

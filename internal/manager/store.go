@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -110,7 +111,7 @@ func (a *App) loadStoreRaw() (*Store, error) {
 	path := a.cfg.StorePath()
 	b, err := readRegularFileNoFollow(path, maxStoreBytes)
 	if errors.Is(err, os.ErrNotExist) {
-		recovered, backupErr := a.loadStoreBackup()
+		recovered, backupErr := a.loadStoreFallback()
 		if backupErr == nil {
 			fmt.Printf("警告：状态文件缺失，已从备份恢复：%s\n", path)
 			return recovered, nil
@@ -127,7 +128,7 @@ func (a *App) loadStoreRaw() (*Store, error) {
 		// 状态文件存在但为空：崩溃/掉电可能在 rename 落地后、数据块写回前把目标截断为
 		// 0 字节。与 JSON 损坏一样优先尝试从备份恢复，避免静默清空全部节点与场景状态
 		// （否则下一次 saveStore 会用空状态覆盖备份，造成不可逆丢失）。
-		if recovered, backupErr := a.loadStoreBackup(); backupErr == nil {
+		if recovered, backupErr := a.loadStoreFallback(); backupErr == nil {
 			fmt.Printf("警告：状态文件为空，已从备份恢复：%s\n", path)
 			return recovered, nil
 		} else {
@@ -136,7 +137,7 @@ func (a *App) loadStoreRaw() (*Store, error) {
 	}
 	st, sanitized, decodeErr := decodeStore(b)
 	if decodeErr != nil {
-		if recovered, backupErr := a.loadStoreBackup(); backupErr == nil {
+		if recovered, backupErr := a.loadStoreFallback(); backupErr == nil {
 			fmt.Printf("警告：状态文件损坏，已从备份恢复：%s\n", path)
 			return recovered, nil
 		} else {
@@ -150,6 +151,41 @@ func (a *App) loadStoreRaw() (*Store, error) {
 		fmt.Printf("警告：状态文件中的显示文本含控制字符，已在内存中清洗：%s\n", path)
 	}
 	return st, nil
+}
+
+// The backup is written before the main commit point. While the old main is
+// quarantined, a lock-free reader must not mistake the candidate for a commit.
+// Check the evidence between two observations of the backup inode so a racing
+// replacement cannot supply a different generation than the one inspected.
+func (a *App) loadStoreFallback() (*Store, error) {
+	path := a.cfg.StoreBackupPath()
+	before, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, evidence := range []string{
+		a.runtimeTransitionPath(),
+		filepath.Join(a.cfg.CoreDir, globalProxyQuarantineName(filepath.Base(a.cfg.StorePath()))),
+		filepath.Join(a.cfg.CoreDir, globalProxyQuarantineName(filepath.Base(path))),
+	} {
+		if _, statErr := os.Lstat(evidence); statErr == nil {
+			return nil, fmt.Errorf("状态变更中或待恢复，无法确认备份已提交，请稍后重试或执行 proxyscene recover：%s", evidence)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
+	}
+	if before == nil {
+		return nil, os.ErrNotExist
+	}
+	backup, err := a.loadStoreBackup()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	after, statErr := os.Lstat(path)
+	if err != nil || statErr != nil || !os.SameFile(before, after) {
+		return nil, fmt.Errorf("读取期间状态备份发生变化，请稍后重试")
+	}
+	return backup, nil
 }
 
 func (a *App) loadStoreBackup() (*Store, error) {

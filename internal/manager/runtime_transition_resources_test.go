@@ -360,8 +360,8 @@ func TestRuntimeResourceDevCompensationReplaysUnrecordedGitMutation(t *testing.T
 	}
 	originalMutate := devMutateGitConfig
 	fail := true
-	devMutateGitConfig = func(user string, id *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
-		err := originalMutate(user, id, location, expected, args...)
+	devMutateGitConfig = func(tx *runtimeUserFiles, user string, id *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
+		err := originalMutate(tx, user, id, location, expected, args...)
 		if err == nil && fail {
 			fail = false
 			return errors.New("process stopped after durable Git mutation")
@@ -390,7 +390,8 @@ func TestRuntimeResourceDevCompensationReplaysUnrecordedGitMutation(t *testing.T
 	}
 }
 
-func TestRuntimeResourceDevUserTransitionRestoresBothIdentities(t *testing.T) {
+func runtimeDevSwitchFixture(t *testing.T) (*App, map[string]string) {
+	t.Helper()
 	_, _ = realDevConfigFixture(t)
 	app := testApp(t)
 	app.cfg.DevTargetUser = "dev-old"
@@ -402,6 +403,65 @@ func TestRuntimeResourceDevUserTransitionRestoresBothIdentities(t *testing.T) {
 		}
 		return localUserIdentity{Name: name, UID: os.Geteuid(), GID: os.Getegid(), Home: home}, nil
 	}
+	return app, homes
+}
+
+func TestRuntimeResourceDevUserSwitchGitPartialRelease(t *testing.T) {
+	requireDevGit(t)
+	app, homes := runtimeDevSwitchFixture(t)
+	devCommandExists = func(name string) bool { return name == "git" }
+	devIOWrite(t, filepath.Join(homes["dev-old"], ".gitconfig"), "[http]\nproxy = old-1\nproxy = old-2\n[https]\nproxy = old-3\n")
+	devIOWrite(t, filepath.Join(homes["dev-new"], ".gitconfig"), "[http]\nproxy = new-1\n[https]\nproxy = new-2\n")
+	if err := app.applyDev(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := app.cfg
+	cfg.DevTargetUser = "dev-new"
+	cfg.DevHTTPPort += 1000
+	candidate := NewApp(cfg)
+	snapshot, err := captureRuntimeDev(app, candidate, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &runtimeUserFiles{resources: &runtimeResourceSnapshot{Dev: snapshot}, checkpoint: func() error { return nil }}
+	candidate.userFiles = tx
+	app.userFiles = tx
+	original := devMutateGitConfig
+	injected := errors.New("fail after old user's unset")
+	triggered := false
+	devMutateGitConfig = func(tx *runtimeUserFiles, user string, id *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
+		err := original(tx, user, id, location, expected, args...)
+		if err == nil && !triggered && user == "dev-old" && args[0] == "--unset-all" {
+			triggered = true
+			return injected
+		}
+		return err
+	}
+	if err := candidate.applyDev(); !triggered || !errors.Is(err, injected) {
+		t.Fatalf("missing injected error: %v", err)
+	}
+	live, err := app.loadDevBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.GitHTTPRestore == nil {
+		t.Error("lost release progress")
+	}
+	for range 2 {
+		if err := compensateRuntimeDev(app, snapshot); err != nil {
+			t.Errorf("cannot recover after partial release: %v", err)
+		}
+	}
+	for _, item := range snapshot.Users {
+		actual, err := snapshotDevProxyConfig(item.Values.User, item.Values, true, false)
+		if err != nil || !reflect.DeepEqual(actual, item.Values) {
+			t.Fatalf("identity %s not restored, %v", item.Values.User, err)
+		}
+	}
+}
+
+func TestRuntimeResourceDevUserTransitionRestoresBothIdentities(t *testing.T) {
+	app, homes := runtimeDevSwitchFixture(t)
 	devCommandExists = func(name string) bool { return name == "npm" }
 	devIOWrite(t, filepath.Join(homes["dev-old"], ".npmrc"), "proxy=http://old-original.invalid:1234\n")
 	newOriginal := []byte("proxy=http://new-original.invalid:1234\nregistry=https://registry.npmjs.org/\n")
@@ -460,8 +520,8 @@ func TestRuntimeResourceDevPendingForwardReleaseCompletesBeforeInverse(t *testin
 	}
 	originalMutate := devMutateGitConfig
 	fail := true
-	devMutateGitConfig = func(user string, id *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
-		err := originalMutate(user, id, location, expected, args...)
+	devMutateGitConfig = func(tx *runtimeUserFiles, user string, id *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
+		err := originalMutate(tx, user, id, location, expected, args...)
 		if err == nil && fail {
 			fail = false
 			return errors.New("crash during forward release")

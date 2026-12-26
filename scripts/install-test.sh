@@ -60,41 +60,45 @@ if arch_release_for_machine riscv64 >/dev/null 2>&1; then
   fail "unsupported architecture accepted"
 fi
 
-assert_eq 64 "$(xray_asset_arch_for_release_arch amd64)" "amd64 Xray asset"
-assert_eq arm64-v8a "$(xray_asset_arch_for_release_arch arm64)" "arm64 Xray asset"
-assert_eq 32 "$(xray_asset_arch_for_release_arch 386)" "386 Xray asset"
-assert_eq arm32-v7a "$(xray_asset_arch_for_release_arch armv7)" "armv7 Xray asset"
 assert_eq "$XRAY_SHA256_ARM64" "$(xray_sha256_for_release_arch arm64)" "arm64 pinned SHA256"
 assert_eq "$GO_SHA256_386" "$(go_tarball_sha256_for_arch 386)" "386 Go SHA256"
 assert_eq "$GO_SHA256_AMD64" "$(go_tarball_sha256_for_arch amd64)" "amd64 Go SHA256"
 assert_eq "$GO_SHA256_ARM64" "$(go_tarball_sha256_for_arch arm64)" "arm64 Go SHA256"
 assert_eq "$GO_SHA256_ARMV6L" "$(go_tarball_sha256_for_arch armv6l)" "armv6l Go SHA256"
-assert_eq 68698442 "$(go_tarball_size_for_arch 386)" "386 Go archive size"
-assert_eq 70553950 "$(go_tarball_size_for_arch amd64)" "amd64 Go archive size"
-assert_eq 67009954 "$(go_tarball_size_for_arch arm64)" "arm64 Go archive size"
-assert_eq 68968196 "$(go_tarball_size_for_arch armv6l)" "armv6l Go archive size"
+assert_eq 68924004 "$(go_tarball_size_for_arch 386)" "386 Go archive size"
+assert_eq 70771336 "$(go_tarball_size_for_arch amd64)" "amd64 Go archive size"
+assert_eq 67208130 "$(go_tarball_size_for_arch arm64)" "arm64 Go archive size"
+assert_eq 69182723 "$(go_tarball_size_for_arch armv6l)" "armv6l Go archive size"
 assert_fails "unsupported Go archive architecture" go_tarball_sha256_for_arch riscv64
-assert_eq \
-  "https://github.com/XTLS/Xray-core/releases/download/v26.9.9/Xray-linux-arm64-v8a.zip" \
-  "$(xray_download_url_for_arch arm64)" \
-  "fixed Xray URL"
-
 upper_sha="$(printf '%s' "$XRAY_SHA256_AMD64" | tr '[:lower:]' '[:upper:]')"
 assert_eq "$XRAY_SHA256_AMD64" "$(normalize_sha256 "$upper_sha")" "uppercase SHA256 normalization"
 if normalize_sha256 not-a-digest >/dev/null 2>&1; then
   fail "invalid SHA256 accepted"
 fi
 
-assert_eq 1.27.1 "$(parse_go_version_output 'go version go1.27.1 linux/amd64')" "Go version parsing"
+assert_eq 1.27.5 "$(parse_go_version_output 'go version go1.27.5 linux/amd64')" "Go version parsing"
 assert_fails "development Go version" parse_go_version_output 'go version devel go1.27-deadbeef linux/amd64'
-go_version_meets_requirement 1.28.0 1.27.1 || fail "newer Go did not meet explicit requirement"
-assert_fails "Go below explicit requirement" go_version_meets_requirement 1.27.1 1.28.0
-go_version_matches_exactly 1.27.1 1.27.1 || fail "exact downloaded Go version rejected"
-assert_fails "downloaded Go version mismatch" go_version_matches_exactly 1.27.2 1.27.1
+go_version_meets_requirement 1.28.0 1.27.5 || fail "newer Go did not meet explicit requirement"
+assert_fails "Go below explicit requirement" go_version_meets_requirement 1.27.5 1.28.0
+go_version_matches_exactly 1.27.5 1.27.5 || fail "exact downloaded Go version rejected"
+assert_fails "downloaded Go version mismatch" go_version_matches_exactly 1.27.6 1.27.5
+(
+  BUILD_FROM_SOURCE=1
+  GO_VERSION=$DEFAULT_GO_VERSION
+  SKIP_XRAY_INSTALL=0
+  XRAY_ZIP_URL=""
+  go_version_for_components 1.27.5 || fail "exact Xray compiler rejected"
+  assert_fails "newer compiler changes pinned Xray bytes" go_version_for_components 1.27.6
+  GO_VERSION=1.27.6
+  assert_fails "non-reproducible Xray compiler selection" validate_online_inputs
+  SKIP_XRAY_INSTALL=1
+  go_version_for_components 1.28.0 || fail "newer manager-only compiler rejected"
+  assert_fails "lower manager-only compiler accepted" go_version_for_components 1.27.5
+)
 
 assert_eq "$DEFAULT_XRAY_VERSION" \
-  "$(xray_marker_for_source official "$DEFAULT_XRAY_VERSION")" \
-  "official Xray version marker"
+  "$(xray_marker_for_source pinned "$DEFAULT_XRAY_VERSION")" \
+  "pinned Xray version marker"
 assert_eq "custom-sha256:$XRAY_SHA256_AMD64" \
   "$(xray_marker_for_source custom "$upper_sha")" \
   "custom Xray provenance marker"
@@ -343,7 +347,7 @@ downloaded_go_toolchain_for_test() (
   mkdir -p "$CORE_DIR" "$TX_DIR" "$fixture_root/go/bin"
   install -m 0700 /dev/stdin "$fixture_root/go/bin/go" <<'FAKE_GO'
 #!/bin/sh
-printf 'go version go1.27.1 linux/amd64\n'
+printf 'go version go1.27.5 linux/amd64\n'
 FAKE_GO
   tar -czf "$GO_FIXTURE_ARCHIVE" -C "$fixture_root" go
   GO_TARBALL_SHA256="$(sha256_file "$GO_FIXTURE_ARCHIVE")"
@@ -448,9 +452,9 @@ assert_fails "invalid Go checksum" bash -c \
   _ "$ROOT/install.sh"
 # shellcheck disable=SC2016 # child-shell variables are intentionally literal here.
 assert_fails "custom Go version without checksum" bash -c \
-  'export PROXYSCENE_INSTALL_TESTING=1 GO_VERSION=1.27.2; source "$1"; validate_common_inputs' \
+  'export PROXYSCENE_INSTALL_TESTING=1 GO_VERSION=1.27.6; source "$1"; validate_common_inputs' \
   _ "$ROOT/install.sh"
-GO_VERSION=1.27.2 GO_TARBALL_SHA256="$GO_SHA256_AMD64" validate_common_inputs
+GO_VERSION=1.27.6 GO_TARBALL_SHA256="$GO_SHA256_AMD64" validate_common_inputs
 
 permission_root="$(mktemp -d)"
 core_mode_for_test="$({
@@ -641,6 +645,91 @@ assert_fails "conflicting installation preconditions" parse_args --offline --exp
   [[ -f "$update_guard_dir/locked" && ! -e "$update_guard_dir/unsafe" ]] \
     || fail "stale updater reached a mutation before precondition check"
 )
+# Both online and offline upgrades must check after locking and before any
+# file transaction. A dangling symlink also represents an unknown state.
+(
+  CORE_DIR="$update_guard_dir/guard-core"
+  mkdir "$CORE_DIR"
+  parse_args() { OFFLINE_REQUESTED="$1"; }
+  require_root() { :; }
+  validate_common_inputs() { :; }
+  validate_online_inputs() { :; }
+  validate_core_dir() { :; }
+  validate_managed_core_dir() { :; }
+  validate_install_bin() { :; }
+  validate_host_ownership_for_install() { :; }
+  bundle_dir() { echo "$update_guard_dir"; }
+  verify_bundle_manifest() { :; }
+  install_packages() { :; }
+  verify_expected_manager() { :; }
+  acquire_install_lock() { :; }
+  acquire_host_runtime_lock() { :; }
+  acquire_store_runtime_lock() {
+    if [[ "$kind" == link ]]; then
+      ln -s missing "$CORE_DIR/runtime-transition.json"
+    else
+      printf 'pending\n' > "$CORE_DIR/runtime-transition.json"
+    fi
+  }
+  begin_transaction() { : > "$update_guard_dir/unsafe"; exit 99; }
+  for kind in file link; do
+    for offline in 0 1; do
+      for skip in 0 1; do
+        SKIP_MANAGER_INIT="$skip"
+        if (main "$offline") 2>"$update_guard_dir/reason"; then fail "pending transaction accepted"; fi
+        grep -q 'proxyscene recover' "$update_guard_dir/reason" || fail "pending guard did not run under lock"
+        [[ ! -e "$update_guard_dir/unsafe" ]] || fail "pending transaction reached file replacement"
+        rm -- "$CORE_DIR/runtime-transition.json"
+      done
+    done
+  done
+)
+
+# A failed initial installation in a pre-created directory can leave a lock.
+(
+  CORE_DIR="$update_guard_dir/retry"
+  mkdir "$CORE_DIR"
+  validate_managed_core_dir
+  touch "$CORE_DIR/.state.lock"
+  chmod 600 "$CORE_DIR/.state.lock"
+  validate_managed_core_dir
+  ln "$CORE_DIR/.state.lock" "$update_guard_dir/link"
+  assert_fails "linked state lock" validate_managed_core_dir
+  rm "$update_guard_dir/link"
+  echo unrelated > "$CORE_DIR/other"
+  assert_fails "unmarked directory with unrelated file" validate_managed_core_dir
+)
+
+# A failed recovery must leave both the old executable and its destination
+# mapping available. Reproduce a lack of temporary space on restore.
+(
+  CORE_DIR="$update_guard_dir/service-core"
+  INSTALL_BIN="$update_guard_dir/proxyscene"
+  TRANSACTION_TMP_ROOT="$update_guard_dir/transactions"
+  TX_DIR=""
+  mkdir "$CORE_DIR"
+  validate_trusted_directory_chain() { :; }
+  render_installation_ownership > "$CORE_DIR/installation-ownership.json"
+  chmod 600 "$CORE_DIR/installation-ownership.json"
+  printf 'before\n' > "$CORE_DIR/xray"
+  printf 'after\n' > "$update_guard_dir/new"
+  chown 0:65534 "$CORE_DIR" "$CORE_DIR/xray"
+  chmod 750 "$CORE_DIR" "$CORE_DIR/xray"
+  begin_transaction
+  chgrp 65533 "$CORE_DIR/xray"
+  assert_fails "inconsistent Xray service group" transactional_replace "$update_guard_dir/new" "$CORE_DIR/xray" 700 Xray
+  chgrp 65534 "$CORE_DIR/xray"
+  transactional_replace "$update_guard_dir/new" "$CORE_DIR/xray" 700 Xray
+  assert_eq 0:65534:750 "$(stat -c '%u:%g:%a' "$CORE_DIR/xray")" "preserve Xray service execution"
+  mktemp() { return 1; }
+  rollback_transaction 2>"$update_guard_dir/rollback"
+  grep -Fq "$TX_DIR" "$update_guard_dir/rollback" || fail "missing backup location"
+  assert_eq 700 "$(stat -c '%a' "$TX_DIR")" "retained private directory"
+  assert_eq before "$(cat "$TX_DIR/backup-0")" "retained original"
+  assert_eq "$(printf '0\t1\t%s' "$CORE_DIR/xray")" "$(cat "$TX_DIR/targets.tsv")" "retained backup map"
+  assert_eq after "$(cat "$CORE_DIR/xray")" "failed restore must not destroy current file"
+)
+
 rm -rf "$update_guard_dir"
 trap - EXIT
 

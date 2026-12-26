@@ -423,6 +423,11 @@ func setOpenClawJSON5ProxySource(raw []byte, value json.RawMessage, source []byt
 			return nil, false, fmt.Errorf("OpenClaw proxy 恢复词法值与 journal 原值不一致")
 		}
 		out, err := addOrReplaceOpenClawJSON5Proxy(doc, source)
+		if err == nil {
+			if err := validateOpenClawOutput(out); err != nil {
+				return nil, false, err
+			}
+		}
 		return out, err == nil, err
 	}
 	if !currentPresent {

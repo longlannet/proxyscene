@@ -7,10 +7,10 @@ set -euo pipefail
 umask 077
 export LC_ALL=C GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS=''
 
-readonly XRAY_COMMIT="52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120"
-readonly XRAY_MODULE_VERSION="v1.260327.1-0.20260908222543-52a412d9e2f5"
-readonly XRAY_MODULE_SUM="h1:BsUC2sCXcdVCb09SUh1iWku0ci779t4bUIlKUor1ZRI="
-readonly XRAY_GO_VERSION="go1.27.1"
+readonly XRAY_COMMIT="676eaf66f8f05d4d558ee7a74b4736623d3feeb9"
+readonly XRAY_MODULE_VERSION="v1.260327.1-0.20261109052709-676eaf66f8f0"
+readonly XRAY_MODULE_SUM="h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo="
+readonly XRAY_GO_VERSION="go1.27.5"
 readonly GOVULNCHECK_VERSION="v1.6.0"
 
 fail() { printf 'Xray security verification failed: %s\n' "$*" >&2; exit 1; }
@@ -35,14 +35,14 @@ goarch="$(awk -F '\t' '$2 == "build" && $3 ~ /^GOARCH=/ {sub(/^GOARCH=/, "", $3)
 [[ "$goos" == linux ]] || fail "only pinned Linux binaries are supported"
 goarm=""
 case "$goarch" in
-  amd64) expected_sha=c4ae6798c38e0e5343b192406746333cd0ba7ff3eb984f8c4b9939dcb68c3f8a ;;
-  arm64) expected_sha=c1defe42b6db958a97c5e049a02a00a4baaedaca7b51c1c229f0830e288acef5 ;;
-  386) expected_sha=fefb0d8176949278f3428d62bf9c21bb1a038fc598cb147072a41d3932c195a6 ;;
-  arm) expected_sha=ec346d24f45ebd28180d4342a24e0f27f98498777bcb1ab20250c78bf2c3e3a1; goarm=7 ;;
+  amd64) expected_sha=3316b3ef9d6b91e97f38f0c095350810c2a49a9d645dcd2d7c859e76f155b885 ;;
+  arm64) expected_sha=14387772202596ba1aa1c815687becd8caf9d1d03bd8bd0d4104099101e9acc0 ;;
+  386) expected_sha=90b9b570bb3ef06aa0b7cfdf38664f7b7a4add0158dd0f37f0f3f1a61a68b58d ;;
+  arm) expected_sha=b315364b03e2ca2681707bd4a7e7526332dcb2fef799a276398883c469547ba3; goarm=7 ;;
   *) fail "unsupported binary architecture: $goarch" ;;
 esac
 [[ "$(sha256sum "$binary" | awk '{print $1}')" == "$expected_sha" ]] \
-  || fail "binary digest differs from the reviewed upstream asset"
+  || fail "binary digest differs from the reviewed proxyscene build"
 
 metadata="$(go mod download -json "github.com/xtls/xray-core@$XRAY_COMMIT")" \
   || fail "cannot obtain exact corresponding source"
@@ -55,8 +55,8 @@ source_dir="$(jq -er '.Dir' <<< "$metadata")"
 mkdir "$work/source"
 # Keep Xray as a versioned dependency: govulncheck skips advisories for an
 # unversioned main module. This also lets go mod verify hash Xray itself.
-printf 'module proxyscene-xray-security-check\n\ngo 1.27.1\n\nrequire github.com/xtls/xray-core %s\n' \
-  "$XRAY_MODULE_VERSION" > "$work/source/go.mod"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cp -- "$script_dir/xray/go.mod" "$script_dir/xray/go.sum" "$work/source/"
 # go mod download trusts an existing extracted directory and cached ziphash.
 # Recompute both ZIP and directory contents before loading any cached source.
 go -C "$work/source" mod verify || fail "cached Xray source content mismatch"
@@ -65,10 +65,10 @@ go -C "$work/source" mod verify || fail "cached Xray source content mismatch"
 # checksums. An updated source graph must never stand in for an older binary.
 awk -F '\t' '$2 == "dep" {print $3 "\t" $4 "\t" $5}' "$work/buildinfo.txt" \
   | sort -u > "$work/binary-dependencies.tsv"
-[[ "$(wc -l < "$work/binary-dependencies.tsv")" -eq 47 ]] || fail "unexpected binary dependency count"
+[[ "$(wc -l < "$work/binary-dependencies.tsv")" -eq 45 ]] || fail "unexpected binary dependency count"
 { cat "$work/binary-dependencies.tsv"; printf '%s\t%s\t%s\n' github.com/xtls/xray-core "$XRAY_MODULE_VERSION" "$XRAY_MODULE_SUM"; } \
   | sort -u > "$work/expected-source-dependencies.tsv"
-CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" GOFLAGS=-mod=mod \
+CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" GOFLAGS=-mod=readonly \
   go -C "$work/source" list -deps \
     -f '{{with .Module}}{{if not .Main}}{{.Path}}{{"\t"}}{{.Version}}{{"\t"}}{{.Sum}}{{end}}{{end}}' github.com/xtls/xray-core/main \
   | awk 'NF' | sort -u > "$work/source-dependencies.tsv"

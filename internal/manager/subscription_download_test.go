@@ -113,6 +113,42 @@ func TestSubscriptionPolicyAndLimitsNeverFallBack(t *testing.T) {
 	}
 }
 
+func TestSubscriptionBatchByteLimitPreservesStore(t *testing.T) {
+	for _, declared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("declared=%v", declared), func(t *testing.T) {
+			a, before := subscriptionUpdateFixture(t, "https://one.example/sub", "https://two.example/sub")
+			direct := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				resp := subscriptionFixtureResponse(http.StatusOK, subscriptionFixtureBody)
+				if declared {
+					resp.ContentLength = int64(len(subscriptionFixtureBody))
+				}
+				return resp, nil
+			})}
+			proxy := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("batch limit must not use the proxy fallback")
+				return nil, nil
+			})}
+			size := int64(len(subscriptionFixtureBody))
+			d := &subscriptionDownloader{direct: direct, proxy: proxy, bytesRead: maxSubscriptionBatchBytes - 2*size + 1}
+			download := func(raw string) (preparedSubscription, error) {
+				return d.Prepare(context.Background(), raw)
+			}
+			if err := a.updateSubscriptionsWithDownloader("--all", download); !errors.Is(err, errSubscriptionBatchLimit) {
+				t.Fatalf("aggregate byte limit not enforced: %v", err)
+			}
+			assertSubscriptionStoreUnchanged(t, a, before)
+
+			d.bytesRead = maxSubscriptionBatchBytes - size
+			if _, err := download(before.Subscriptions[0]); err != nil || d.bytesRead != maxSubscriptionBatchBytes {
+				t.Fatalf("exact budget should pass: %v", err)
+			}
+			if _, err := download(before.Subscriptions[1]); !errors.Is(err, errSubscriptionBatchLimit) {
+				t.Fatal("exhausted download budget accepted another feed")
+			}
+		})
+	}
+}
+
 func TestSubscriptionCancellationDoesNotFallBack(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0

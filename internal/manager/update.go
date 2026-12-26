@@ -198,7 +198,21 @@ func updateMenuWithRunner(run func(updateOptions) (bool, error)) (bool, error) {
 
 // Only an installed running executable can initiate replacement. Linux's proc
 // handle identifies the executing inode even after its original path is reused.
+func (a *App) requireSettledRuntime() error {
+	pending, err := a.hasRuntimeTransition()
+	if err != nil {
+		return fmt.Errorf("无法确认运行事务状态：%w", err)
+	}
+	if pending {
+		return fmt.Errorf("存在未完成运行事务，请先使用原管理程序执行 proxyscene recover")
+	}
+	return nil
+}
+
 func (a *App) preflightSelfUpdate(arch string) (string, error) {
+	if err := a.requireSettledRuntime(); err != nil {
+		return "", err
+	}
 	if err := a.validateInstallationOwnership(); err != nil {
 		return "", err
 	}

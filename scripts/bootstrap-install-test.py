@@ -64,7 +64,7 @@ class BootstrapTests(unittest.TestCase):
         self.payload = archive(self.files)
         self.metadata = {"schema_version": 1, "version": "0.11.0", "tag": "v0.11.0", "commit": "a" * 40,
                          "release_id": 42, "published_at": "2026-09-29T00:00:00Z", "notes": "Test release.", "assets": {}}
-        names = ["install.sh", "checksums.txt", "xray_source_v26.9.9.tar.gz"]
+        names = ["install.sh", "checksums.txt", "xray_source_v26.11.9.tar.gz"]
         for arch in BOOT.ARCHES:
             names += ["proxyscene_linux_" + arch + ".tar.gz", "proxyscene_bundle_linux_" + arch + ".tar.gz"]
         self.metadata["assets"] = {name: {"size": 1, "sha256": "b" * 64} for name in names}

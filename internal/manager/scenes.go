@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -123,8 +124,10 @@ func (a *App) restoreScene(st *Store, scene Scene) error {
 }
 
 func (a *App) applyDev() error {
-	if err := a.resumePendingDevApplyRollback(); err != nil {
-		return fmt.Errorf("续跑开发代理上一轮应用回滚失败：%w", err)
+	if a.userFiles == nil {
+		if err := a.resumePendingDevApplyRollback(); err != nil {
+			return fmt.Errorf("续跑开发代理上一轮应用回滚失败：%w", err)
+		}
 	}
 	user, err := a.devTargetUser()
 	if err != nil {
@@ -132,25 +135,45 @@ func (a *App) applyDev() error {
 	}
 	gitAvailable := devCommandExists("git")
 	npmAvailable := devCommandExists("npm")
-	if !gitAvailable && !npmAvailable {
-		return fmt.Errorf("开发代理需要 git 或 npm，但当前都不可用")
-	}
 	priorOwnership, err := a.loadDevBackup()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if a.userFiles != nil && !reflect.DeepEqual(priorOwnership, a.userFiles.resources.Dev.Before) {
+		return errors.Join(errDevPlanChanged, errDevPlanUnstarted)
+	}
+	// Already-managed .npmrc keys remain readable even if npm left PATH.
+	npmAvailable = npmAvailable || priorOwnership != nil && priorOwnership.User == user && priorOwnership.NPMManaged
+	if !gitAvailable && !npmAvailable {
+		return fmt.Errorf("开发代理需要 git 或 npm，但当前都不可用")
+	}
+	ownershipRecorded := false
 	rejectNewOwnership := func(reason error) error {
+		if a.userFiles != nil {
+			// A user switch may have completed only part of the old
+			// user's release. Never overwrite its durable Phase/Next.
+			if priorOwnership != nil && priorOwnership.User != user {
+				return reason
+			}
+			if errors.Is(reason, errDevPlanChanged) && !ownershipRecorded {
+				return errors.Join(reason, errDevPlanUnstarted)
+			}
+		}
 		var cleanupErr error
 		if priorOwnership == nil {
 			cleanupErr = devRemoveBackup(a.cfg.DevBackupPath())
 		} else {
 			cleanupErr = a.writeDevBackup(priorOwnership)
 		}
+		if a.userFiles != nil && cleanupErr == nil && (priorOwnership == nil || priorOwnership.User == user) {
+			return errors.Join(reason, errDevPlanUnstarted)
+		}
 		return errors.Join(reason, wrapRollbackError("撤销尚未应用的开发代理 ownership", cleanupErr))
 	}
 	if err := a.backupDevConfig(user); err != nil {
 		return rejectNewOwnership(err)
 	}
+	ownershipRecorded = true
 	backup, err := a.loadDevBackup()
 	if err != nil {
 		return rejectNewOwnership(err)
@@ -167,6 +190,13 @@ func (a *App) applyDev() error {
 		return rejectNewOwnership(err)
 	}
 
+	if a.userFiles != nil {
+		planned := a.plannedDevUser(user)
+		if planned == nil || planned.Release != nil || !reflect.DeepEqual(snapshot, planned.Values) {
+			return rejectNewOwnership(errDevPlanChanged)
+		}
+	}
+
 	// Newly acquired ownership and the apply snapshot must describe the same
 	// proxy values. Otherwise an edit between the two reads would be overwritten
 	// while the eventual restore still used the earlier ownership values.
@@ -178,9 +208,9 @@ func (a *App) applyDev() error {
 		(!optionalStringsEqual(snapshot.NPMProxy, backup.NPMProxy) || !optionalStringsEqual(snapshot.NPMHTTPSProxy, backup.NPMHTTPSProxy)) {
 		return rejectNewOwnership(fmt.Errorf("npm 原值在首次备份后变化，拒绝覆盖：%w", errUserFileChanged))
 	}
-	if priorOwnership != nil {
-		managedHTTP := managedDevProxyValues(backup, true, proxy)
-		managedHTTPS := managedDevProxyValues(backup, false, proxy)
+	if priorOwnership != nil && priorOwnership.User == user {
+		managedHTTP := managedDevProxyValues(priorOwnership, true)
+		managedHTTPS := managedDevProxyValues(priorOwnership, false)
 		if gitAvailable && priorOwnership.GitManaged &&
 			(!devGitApplyValueKnown(snapshot.GitHTTPProxy, backup.GitHTTPProxy, managedHTTP) ||
 				!devGitApplyValueKnown(snapshot.GitHTTPSProxy, backup.GitHTTPSProxy, managedHTTPS)) {
@@ -209,7 +239,7 @@ func (a *App) applyDev() error {
 		if !backup.GitManaged {
 			return rejectNewOwnership(fmt.Errorf("开发代理 ownership 备份未绑定 Git global 配置"))
 		}
-		if err := devMutateGitConfig(user, backup.Identity, backup.GitConfigLocation, snapshot.GitHTTPProxy, "--replace-all", "--", "http.proxy", proxy); err != nil {
+		if err := devMutateGitConfig(a.userFiles, user, backup.Identity, backup.GitConfigLocation, snapshot.GitHTTPProxy, "--replace-all", "--", "http.proxy", proxy); err != nil {
 			return apply(err)
 		}
 		appliedSteps++
@@ -219,7 +249,7 @@ func (a *App) applyDev() error {
 		if err := verifyManagedGitProxy(user, backup.Identity, backup.GitConfigLocation, "http.proxy", proxy); err != nil {
 			return apply(err)
 		}
-		if err := devMutateGitConfig(user, backup.Identity, backup.GitConfigLocation, snapshot.GitHTTPSProxy, "--replace-all", "--", "https.proxy", proxy); err != nil {
+		if err := devMutateGitConfig(a.userFiles, user, backup.Identity, backup.GitConfigLocation, snapshot.GitHTTPSProxy, "--replace-all", "--", "https.proxy", proxy); err != nil {
 			return apply(err)
 		}
 		appliedSteps++
@@ -233,11 +263,11 @@ func (a *App) applyDev() error {
 		fmt.Println("提示：未找到 git，跳过 git 代理设置")
 	}
 	if npmAvailable {
-		if err := devMutateNPMConfig(user, backup.Identity, "proxy", snapshot.NPMProxy, &proxy); err != nil {
+		if err := devMutateNPMConfig(a.userFiles, user, backup.Identity, "proxy", snapshot.NPMProxy, &proxy); err != nil {
 			return apply(err)
 		}
 		appliedSteps++
-		if err := devMutateNPMConfig(user, backup.Identity, "https-proxy", snapshot.NPMHTTPSProxy, &proxy); err != nil {
+		if err := devMutateNPMConfig(a.userFiles, user, backup.Identity, "https-proxy", snapshot.NPMHTTPSProxy, &proxy); err != nil {
 			return apply(err)
 		}
 		appliedSteps++
@@ -253,7 +283,7 @@ func verifyManagedGitProxy(user string, identity *persistedUserIdentity, locatio
 		return fmt.Errorf("验证 git %s 受管值失败：%w", key, err)
 	}
 	if !slices.Equal(values, []string{proxy}) {
-		return fmt.Errorf("git %s 写入后不是唯一受管值，拒绝继续：%v", key, values)
+		return fmt.Errorf("git %s 写入后不是唯一受管值，拒绝继续（共 %d 项）", key, len(values))
 	}
 	return nil
 }

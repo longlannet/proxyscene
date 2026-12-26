@@ -35,7 +35,14 @@ const (
 var (
 	openClawLookupUserIdentity = lookupLocalUserIdentity
 	openClawReadUserConfig     = readUserFileNoFollow
-	openClawWriteUserConfigCAS = func(user string, identity *persistedUserIdentity, path string, expected, data []byte, perm os.FileMode) error {
+	openClawWriteUserConfigCAS = func(tx *runtimeUserFiles, user string, identity *persistedUserIdentity, path string, expected, data []byte, perm os.FileMode) error {
+		if tx != nil {
+			current, err := verifyPersistedUserIdentity(user, identity, openClawLookupUserIdentity)
+			if err != nil {
+				return err
+			}
+			return tx.replace(SceneTelegram, user, current, path, expected, data, nil)
+		}
 		return writeUserFileAtomicCASPersisted(user, identity, openClawLookupUserIdentity, path, expected, data, perm)
 	}
 	openClawWriteJournalFile      = writeFileAtomic
@@ -121,11 +128,21 @@ func readOpenClawUserConfig(user string, identity *persistedUserIdentity, path s
 	return openClawReadUserConfig(user, path, maxOpenClawConfigBytes)
 }
 
-func writeOpenClawUserConfigCAS(user string, identity *persistedUserIdentity, path string, expected, data []byte) error {
+func validateOpenClawOutput(data []byte) error {
+	if int64(len(data)) > maxOpenClawConfigBytes {
+		return fmt.Errorf("修改后的 OpenClaw 配置超过 %d 字节，拒绝写入", maxOpenClawConfigBytes)
+	}
+	return nil
+}
+
+func (a *App) writeOpenClawUserConfigCAS(user string, identity *persistedUserIdentity, path string, expected, data []byte) error {
+	if err := validateOpenClawOutput(data); err != nil {
+		return err
+	}
 	if err := verifyOpenClawUserIdentity(user, identity); err != nil {
 		return err
 	}
-	return openClawWriteUserConfigCAS(user, identity, path, expected, data, 0o600)
+	return openClawWriteUserConfigCAS(a.userFiles, user, identity, path, expected, data, 0o600)
 }
 
 func (a *App) openClawJournalPath() string {
@@ -404,6 +421,10 @@ func (a *App) applyOpenClawTelegramProxy(target systemdTargetName, proxyURL stri
 		if err != nil {
 			return fmt.Errorf("解析 openclaw 配置失败（%s）：%w", path, err)
 		}
+		out, didChange, err := setOpenClawTelegramProxy(raw, proxyURL)
+		if err != nil {
+			return err
+		}
 		if entry == nil {
 			originalLexeme, sourcePresent, err := openClawTelegramProxyLexeme(raw)
 			if err != nil {
@@ -426,6 +447,9 @@ func (a *App) applyOpenClawTelegramProxy(target systemdTargetName, proxyURL stri
 				Targets:                   []string{targetKey},
 				PendingTargets:            []string{targetKey},
 				Phase:                     openClawPhasePrepared,
+			}
+			if !a.userFiles.allowsNewOpenClawEntry(entry) {
+				return fmt.Errorf("用户 %s 的 OpenClaw 代理、身份或配置结构在规划后变化，拒绝接管", user)
 			}
 			journal.Users[user] = entry
 			if err := a.saveOpenClawProxyJournal(journal); err != nil {
@@ -479,23 +503,12 @@ func (a *App) applyOpenClawTelegramProxy(target systemdTargetName, proxyURL stri
 			managed = true
 		}
 
-		desired := entry.PendingManagedValue
-		if !proxyStateMatchesString(current, present, desired) {
-			out, didChange, err := setOpenClawTelegramProxy(raw, desired)
-			if err != nil {
-				return err
+		if didChange {
+			if err := a.writeOpenClawUserConfigCAS(user, identity, path, raw, out); err != nil {
+				return fmt.Errorf("按预期原值写入 openclaw 配置失败（%s）：%w", path, err)
 			}
-			if didChange {
-				if err := writeOpenClawUserConfigCAS(user, identity, path, raw, out); err != nil {
-					return fmt.Errorf("按预期原值写入 openclaw 配置失败（%s）：%w", path, err)
-				}
-				changed = true
-			}
-		} else {
-			// prepared/restoring can mean the previous process changed the file but
-			// crashed before restarting the service. Force the caller to replay it.
-			changed = true
 		}
+		// A prepared entry may still need a restart after an interrupted write.
 		changed = true
 		managed = true
 		return nil
@@ -729,30 +742,18 @@ func (a *App) prepareRestoreOpenClawTelegramProxy(target systemdTargetName) (res
 			restartNeeded = true
 			return nil
 		}
+		out, changed, err := entry.restoredConfig(raw)
+		if err != nil {
+			return err
+		}
 		entry.PendingManagedValue = ""
 		entry.PendingTargets = nil
 		entry.Phase = openClawPhaseRestoring
 		if err := a.saveOpenClawProxyJournal(journal); err != nil {
 			return err
 		}
-		restoreSource := cloneRawMessage(entry.OriginalValue)
-		if entry.OriginalLexeme != "" {
-			restoreSource = []byte(entry.OriginalLexeme)
-		}
-		out, changed, err := replaceOpenClawTelegramProxySourceWithStructure(
-			raw,
-			entry.OriginalValue,
-			restoreSource,
-			entry.OriginalPresent,
-			entry.OriginalStructureRecorded,
-			entry.OriginalChannelsPresent,
-			entry.OriginalTelegramPresent,
-		)
-		if err != nil {
-			return err
-		}
 		if changed {
-			if err := writeOpenClawUserConfigCAS(user, entry.Identity, path, raw, out); err != nil {
+			if err := a.writeOpenClawUserConfigCAS(user, entry.Identity, path, raw, out); err != nil {
 				return err
 			}
 			fmt.Printf("已恢复用户 %s 的 openclaw channels.telegram.proxy 原值\n", user)
@@ -916,6 +917,15 @@ func replaceOpenClawTelegramProxyRawWithStructure(raw []byte, value json.RawMess
 
 func replaceOpenClawTelegramProxySourceWithStructure(raw []byte, value json.RawMessage, source []byte, present, structureRecorded, channelsPresent, telegramPresent bool) ([]byte, bool, error) {
 	return setOpenClawJSON5ProxySource(raw, value, source, present, structureRecorded, channelsPresent, telegramPresent)
+}
+
+func (entry *openClawProxyJournalEntry) restoredConfig(raw []byte) ([]byte, bool, error) {
+	source := []byte(entry.OriginalValue)
+	if entry.OriginalLexeme != "" {
+		source = []byte(entry.OriginalLexeme)
+	}
+	return replaceOpenClawTelegramProxySourceWithStructure(raw, entry.OriginalValue, source,
+		entry.OriginalPresent, entry.OriginalStructureRecorded, entry.OriginalChannelsPresent, entry.OriginalTelegramPresent)
 }
 
 func validateOpenClawProxyRaw(raw json.RawMessage) error {

@@ -53,6 +53,37 @@ func setCoreFile(path string, before, after coreFileState) error {
 	return err
 }
 
+// A crash can leave either the original (during apply) or the candidate
+// (during compensation) quarantined, with or without its replacement. Both
+// names must agree with the durable plan before either core file is changed.
+type coreRecoveryFile struct {
+	path          string
+	before, after coreFileState
+}
+
+func (f coreRecoveryFile) allowed() []globalProxyArtifactState {
+	return []globalProxyArtifactState{f.before.artifact(), f.after.artifact()}
+}
+
+func (f coreRecoveryFile) needsRestore() (bool, error) {
+	current, quarantined, err := readGlobalProxyArtifactLogical(f.path, f.allowed())
+	if err != nil {
+		return false, fmt.Errorf("核验核心文件及隔离记录失败：%s：%w", f.path, err)
+	}
+	if !globalProxyStateMatchesAny(current, f.allowed()) || (quarantined && coreFilesEqual(f.before, f.after)) {
+		return false, fmt.Errorf("核心补偿检测到外部修改，保留配置：%s", f.path)
+	}
+	return quarantined || !coreFilesEqual(coreFileFrom(current), f.before), nil
+}
+
+func (f coreRecoveryFile) restore() error {
+	if f.before.Present {
+		return writeGlobalProxyArtifactCAS(f.path, f.allowed(), f.before.artifact())
+	}
+	_, err := removeGlobalProxyArtifactCAS(f.path, f.allowed())
+	return err
+}
+
 type coreMetadata struct {
 	Mode   uint32 `json:"mode"`
 	UID    uint32 `json:"uid"`
@@ -547,12 +578,16 @@ func (a *App) compensateCorePlan(p *runtimeCorePlan, checkpoint func() error) er
 		return err
 	}
 	needsService := stateBeforeRestore.NeedReload == "yes" || stateBeforeRestore.Active != p.BeforeService.Active || (stateBeforeRestore.Enabled == "enabled") != (p.BeforeService.Enabled == "enabled")
-	for path, want := range map[string]coreFileState{a.cfg.XrayConfig(): p.BeforeConfig, coreUnitPath(a.cfg): p.BeforeUnit} {
-		current, err := readCoreFile(path)
+	files := []coreRecoveryFile{
+		{a.cfg.XrayConfig(), p.BeforeConfig, p.AfterConfig},
+		{coreUnitPath(a.cfg), p.BeforeUnit, p.AfterUnit},
+	}
+	for _, file := range files {
+		restore, err := file.needsRestore()
 		if err != nil {
 			return err
 		}
-		if !coreFilesEqual(current, want) {
+		if restore {
 			needsService = true
 		}
 	}
@@ -566,24 +601,35 @@ func (a *App) compensateCorePlan(p *runtimeCorePlan, checkpoint func() error) er
 		}
 	}
 	changed := false
-	for _, file := range []struct {
-		path          string
-		before, after coreFileState
-	}{{a.cfg.XrayConfig(), p.BeforeConfig, p.AfterConfig}, {coreUnitPath(a.cfg), p.BeforeUnit, p.AfterUnit}} {
-		current, err := readCoreFile(file.path)
+	for _, file := range files {
+		restore, err := file.needsRestore()
 		if err != nil {
 			return err
 		}
-		if coreFilesEqual(current, file.before) {
+		if !restore {
 			continue
 		}
-		if !coreFilesEqual(current, file.after) {
-			return fmt.Errorf("核心补偿检测到外部修改，保留配置：%s", file.path)
+		if !p.RestoreServicePending {
+			return fmt.Errorf("核心文件在补偿检查后变化，保留配置：%s", file.path)
 		}
-		if err := setCoreFile(file.path, current, file.before); err != nil {
+		if err := file.restore(); err != nil {
 			return err
 		}
 		changed = true
+	}
+	if p.RestoreServicePending {
+		// A previous attempt could have completed the rename or unlink but
+		// failed its directory sync. Confirm both files before restarting.
+		for _, file := range files {
+			if err := syncGlobalProxyArtifactDir(file.path); err != nil {
+				return err
+			}
+			if restore, err := file.needsRestore(); err != nil {
+				return err
+			} else if restore {
+				return fmt.Errorf("核心文件补偿尚未完成：%s", file.path)
+			}
+		}
 	}
 	if err := setCoreMetadata(a.cfg.XrayBin(), p.AfterBinary, p.BeforeBinary); err != nil {
 		return err
