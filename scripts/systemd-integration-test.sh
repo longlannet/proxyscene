@@ -12,6 +12,7 @@ readonly V092_BUNDLE_SHA256="0464e87cb15fbcfd6f967202d805f2d699952a5c12053b9392d
 readonly V0110_BUNDLE_SHA256="2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab94643c0bcb4389a195"
 readonly V0123_BUNDLE_SHA256="6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc"
 readonly V0130_BUNDLE_SHA256="424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2"
+readonly V0140_BUNDLE_SHA256="67f3ddcec8786ff5adea0817cf80a982b5822ce878959a1133ac1c14fb0c8007"
 readonly HERMES_USER=proxyscene-hermes-test
 readonly HERMES_HOME_DIR=/home/proxyscene-hermes-test/.hermes-layout
 readonly HERMES_PROJECT=/usr/local/lib/hermes-agent
@@ -38,6 +39,7 @@ upgrade_baseline_identity() {
     "$V0110_BUNDLE_SHA256") printf '%s\n' 'v0.11.0 1.27.1' ;;
     "$V0123_BUNDLE_SHA256") printf '%s\n' 'v0.12.3 1.27.1' ;;
     "$V0130_BUNDLE_SHA256") printf '%s\n' 'v0.13.0 1.27.5' ;;
+    "$V0140_BUNDLE_SHA256") printf '%s\n' 'v0.14.0 1.27.5' ;;
     *) fail "unsupported upgrade baseline bundle SHA256: $1" ;;
   esac
 }
@@ -775,6 +777,30 @@ runtime_transaction_canary() {
   printf 'CORE_UNLOADED_OVERRIDE_REFUSAL_VERIFIED real_systemd=1\n'
 }
 
+failover_canary() {
+  local state="$1" before invocation i
+  log "check the optional timer and preserve an unavailable default without alternatives"
+  assert_no_path /etc/systemd/system/proxyscene-failover.timer
+  assert_no_path /opt/proxyscene/failover.json
+  before="$(sha256_file "$state")"
+  invocation="$(systemctl show --property=InvocationID --value proxyscene.service)"
+  /usr/local/bin/proxyscene failover on
+  /usr/local/bin/proxyscene failover status
+  systemctl is-active --quiet proxyscene-failover.timer
+  systemctl is-enabled --quiet proxyscene-failover.timer
+  for i in 1 2 3; do
+    systemctl start proxyscene-failover.service
+    assert_json /opt/proxyscene/failover.json ".failures == $i" "default failure $i"
+  done
+  /usr/local/bin/proxyscene failover off
+  assert_no_path /opt/proxyscene/failover.json
+  assert_no_path /etc/systemd/system/proxyscene-failover.timer
+  assert_no_path /etc/systemd/system/proxyscene-failover.service
+  assert_eq "$before" "$(sha256_file "$state")" "no alternative retained Store"
+  assert_eq "$invocation" "$(systemctl show --property=InvocationID --value proxyscene.service)" "no alternative retained Xray"
+  printf 'FAILOVER_TIMER_VERIFIED enabled=1 checked=3 retained=1 disabled=1\n'
+}
+
 # Exercise the installed binary while its production global proxy stays active.
 # The reserved documentation node cannot carry traffic; a recorded HTTPS request
 # failure proves that the isolated core actually started, without a public node.
@@ -807,7 +833,7 @@ subscription_and_probe_canary() {
   env PROXYSCENE_TEST_URL=https://example.com/ PROXYSCENE_GLOBAL_HTTP_PORT=17999 \
     /usr/local/bin/proxyscene node test
   assert_json "$state" \
-    '(.speed_results | length == 1) and all(.speed_results[]; .success == false and .target == "节点实际 HTTPS 代理请求" and (.error | startswith("节点 HTTPS 代理请求失败")))' \
+    '(.speed_results | length == 1) and all(.speed_results[]; .success == false and .target == "自定义 HTTPS 目标" and (.error | startswith("自定义 HTTPS 目标 节点 HTTPS 代理请求失败")))' \
     "isolated core reached the real HTTPS request phase"
   # A legacy node remains unmanaged until explicit adoption, but its matching
   # source membership is recorded during the first refresh.
@@ -865,6 +891,11 @@ subscription_replacement_canary() {
   log "withdraw selected subscription nodes and replace the running core with stored settings"
   /usr/local/bin/proxyscene subscription adopt 1 "$original_id"
   /usr/local/bin/proxyscene node use "$original_id" all
+  assert_json "$state" '(.scene_nodes | length == 0)' "all switches every scene to follow the default"
+  local scene
+  for scene in global dev telegram; do
+    /usr/local/bin/proxyscene node use "$original_id" "$scene"
+  done
   pid="$(systemctl show --property=MainPID --value proxyscene.service)"
   invocation="$(systemctl show --property=InvocationID --value proxyscene.service)"
   printf '%s\n' "$first_url" "$second_url" > "$test_root/subscription-fixture/nodes.txt"
@@ -1038,6 +1069,9 @@ telegram_listener_canary() {
     'any(.outbounds[]; .tag == "proxy-global" and .settings.address == "198.51.100.10") and
      any(.outbounds[]; .tag == "proxy-dev" and .settings.address == "198.51.100.10")' \
     "Telegram node switch did not move global or development traffic"
+  /usr/local/bin/proxyscene node follow telegram
+  assert_telegram_route "$test_root" "$state" 198.51.100.10
+  assert_json "$state" '.scene_nodes.telegram == null' "restored Telegram following the default"
   printf 'TELEGRAM_LISTENER_VERIFIED real_systemd=1 node_switched=1 boot_restored=1 clients_unchanged=1\n'
 }
 
@@ -1388,7 +1422,7 @@ FAULT_SYSTEMCTL
     cd "$old_dir"
     case "$baseline_version" in
       v0.7.1) ./install.sh --offline "$node_url" ;;
-      v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0)
+      v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0)
         ./install.sh --offline
         printf '%s\n' "$node_url" | /usr/local/bin/proxyscene node add --stdin
         ;;
@@ -1415,14 +1449,14 @@ FAULT_SYSTEMCTL
       assert_json "$old_state" '.runtime_config == null' "v0.7.1 has no persisted runtime configuration"
       upgraded_global_port="$custom_port"
       ;;
-    v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0)
+    v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0)
       assert_json "$old_state" ".runtime_config.global_http_port == $custom_port" \
         "$baseline_version custom global port persisted before upgrade"
       upgraded_global_port="$custom_port"
       ;;
   esac
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 ]]; then
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 ]]; then
     log "save a subscription through the official $baseline_version manager before upgrade"
     install -d -m 0700 "$test_root/subscription-fixture"
     printf '%s\n' "$node_url" > "$test_root/subscription-fixture/nodes.txt"
@@ -1434,6 +1468,11 @@ FAULT_SYSTEMCTL
       PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 /usr/local/bin/proxyscene node import --stdin
     assert_json "$old_state" '.nodes | length == 1' "baseline subscription deduplicates the existing node"
     assert_json "$old_state" '.subscriptions == ["http://127.0.0.1:17897/nodes.txt"]' "baseline saved subscription"
+    if [[ "$baseline_version" == v0.14.0 ]]; then
+      /usr/local/bin/proxyscene node use "$(jq -er .default_node_id "$old_state")" all
+      assert_json "$old_state" '(.scene_nodes | length == 3)' "legacy all pinned all three scenes"
+      /usr/local/bin/proxyscene tg on
+    fi
     if [[ "$baseline_version" == v0.13.0 ]]; then
       install_telegram_clients
       enable_legacy_telegram "$old_state"
@@ -1555,19 +1594,30 @@ FAULT_SYSTEMCTL
       '.phase == "active" and all(.artifacts[]; .original_present == false)' \
       "global files retain or migrate into durable ownership"
   done
+  assert_contains /etc/profile.d/proxyscene-global-proxy.sh '127.0.0.1' "upgraded proxy endpoint"
+  assert_contains /etc/profile.d/proxyscene-global-proxy.sh 'NO_PROXY' "upgraded loopback bypass"
   assert_eq enabled "$(systemctl is-enabled proxyscene-restore.service)" \
     "upgraded restore unit"
   assert_json /opt/proxyscene/config.json \
     ".inbounds[] | select(.tag == \"global-http\" and .port == $upgraded_global_port)" \
     "upgraded global inbound"
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 ]]; then
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 ]]; then
     jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
       "$old_state" > "$test_root/subscription-after-upgrade.json"
     cmp -- "$test_root/subscription-before-upgrade.json" "$test_root/subscription-after-upgrade.json" \
       || fail "$baseline_version upgrade changed saved nodes, subscriptions or active runtime settings"
     if [[ "$baseline_version" == v0.13.0 ]]; then
       verify_legacy_telegram_release "$test_root" "$old_state" "$fault_bin"
+    fi
+    if [[ "$baseline_version" == v0.14.0 ]]; then
+      assert_json "$old_state" '.telegram_listener and .scene_enabled.telegram' "fixed listener survived upgrade"
+      assert_json /opt/proxyscene/config.json 'any(.outbounds[]; .tag == "proxy-telegram" and .settings.address == "198.51.100.10")' "retained TG proxy route"
+      wait_for "retained fixed TG port" port_is_listening 7892
+      /usr/local/bin/proxyscene node follow all
+      assert_json "$old_state" '(.scene_nodes | length == 0)' "restored all scene defaults"
+      /usr/local/bin/proxyscene tg stop
+      failover_canary "$old_state"
     fi
     subscription_and_probe_canary "$test_root" "$old_state"
     systemctl stop -- proxyscene-subscription-fixture.service
@@ -1776,6 +1826,9 @@ SECOND_GLOBAL_CONFIG
   wait_for "idle Xray before uninstall" service_is_inactive proxyscene.service
   assert_file /etc/systemd/system/proxyscene.service
   assert_file /etc/systemd/system/proxyscene-restore.service
+  if [[ "$baseline_version" == v0.14.0 ]]; then
+    /usr/local/bin/proxyscene failover on
+  fi
   rm -f /run/proxyscene-main-disable-fault
   failure_output="$test_root/uninstall-main-disable.log"
   expect_failure "uninstall with main-unit disable failure" "$failure_output" \
@@ -1784,6 +1837,9 @@ SECOND_GLOBAL_CONFIG
       PROXYSCENE_FAULT_MARKER=/run/proxyscene-main-disable-fault \
       /usr/local/bin/proxyscene uninstall
   assert_file /run/proxyscene-main-disable-fault
+  assert_no_path /etc/systemd/system/proxyscene-failover.timer
+  assert_no_path /etc/systemd/system/proxyscene-failover.service
+  assert_no_path /opt/proxyscene/failover.json
   assert_no_path /etc/systemd/system/proxyscene-restore.service
   assert_file /etc/systemd/system/proxyscene.service
   /usr/local/bin/proxyscene uninstall

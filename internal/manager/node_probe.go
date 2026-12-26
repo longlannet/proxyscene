@@ -78,9 +78,6 @@ func nodeProbeURL(raw string, allowLocal bool) (*url.URL, error) {
 // Each worker still validates the executable and identity at launch, since
 // the batch runs without the installation lock.
 func (a *App) validateNodeProbeBatch(ctx context.Context) error {
-	if _, err := nodeProbeURL(a.cfg.TestURL, false); err != nil {
-		return err
-	}
 	core, err := a.openNodeProbeCore()
 	if err != nil {
 		return fmt.Errorf("无法验证用于节点测试的 Xray 核心")
@@ -90,22 +87,21 @@ func (a *App) validateNodeProbeBatch(ctx context.Context) error {
 	return err
 }
 
-func (a *App) probeNode(ctx context.Context, n Node) (time.Duration, error) {
+func (a *App) probeNode(ctx context.Context, n Node, targets ...nodeProbeEndpoint) (time.Duration, error) {
 	pn, err := parseRuntimeNode(n.RawURL)
 	if err != nil {
 		return 0, fmt.Errorf("节点参数不受支持或不符合安全要求")
 	}
-	return a.probeParsedNode(ctx, pn, nodeProbeOptions{})
+	return a.probeParsedNode(ctx, pn, nodeProbeOptions{}, targets...)
 }
 
-func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProbeOptions) (latency time.Duration, retErr error) {
-	target := opts.targetURL
-	if target == "" {
-		target = a.cfg.TestURL
-	}
-	targetURL, err := nodeProbeURL(target, opts.allowLocalTarget)
-	if err != nil {
-		return 0, err
+func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProbeOptions, targets ...nodeProbeEndpoint) (latency time.Duration, retErr error) {
+	if len(targets) == 0 {
+		target, err := nodeProbeURL(firstNonEmpty(opts.targetURL, a.cfg.TestURL), opts.allowLocalTarget)
+		if err != nil {
+			return 0, err
+		}
+		targets = nodeProbePlan{{label: nodeProbeTarget, url: target}}
 	}
 	startup := opts.startupTimeout
 	if startup <= 0 {
@@ -122,6 +118,7 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 	}
 
 	var executable *os.File
+	var err error
 	if opts.openCoreForTest != nil {
 		executable, err = opts.openCoreForTest()
 	} else {
@@ -158,7 +155,7 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 		return 0, fmt.Errorf("无法生成节点测试入站认证")
 	}
 	password := hex.EncodeToString(secret)
-	config, err := renderNodeProbeConfig(pn, targetURL, port, password)
+	config, err := renderNodeProbeConfig(pn, targets, port, password)
 	if err != nil {
 		return 0, fmt.Errorf("无法生成节点测试配置")
 	}
@@ -227,7 +224,11 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL.String(), nil)
+	return nodeProbePlan(targets).request(ctx, client)
+}
+
+func (target nodeProbeEndpoint) request(ctx context.Context, client *http.Client) (time.Duration, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.url.String(), nil)
 	if err != nil {
 		return 0, fmt.Errorf("无法创建节点测试请求")
 	}
@@ -238,11 +239,11 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 		return time.Since(start), fmt.Errorf("节点 HTTPS 代理请求失败或超时（连接、认证或证书验证未通过）")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if !target.accepts(resp) {
 		return time.Since(start), fmt.Errorf("节点 HTTPS 测试返回 HTTP %d", resp.StatusCode)
 	}
 	size, err := io.Copy(io.Discard, io.LimitReader(resp.Body, nodeProbeBodyLimit+1))
-	latency = time.Since(start)
+	latency := time.Since(start)
 	if err != nil {
 		return latency, fmt.Errorf("节点 HTTPS 测试响应未完整接收")
 	}
@@ -255,7 +256,7 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 	return latency, nil
 }
 
-func renderNodeProbeConfig(pn *parsedNode, target *url.URL, port int, password string) ([]byte, error) {
+func renderNodeProbeConfig(pn *parsedNode, targets nodeProbePlan, port int, password string) ([]byte, error) {
 	if pn == nil || pn.Outbound == nil {
 		return nil, fmt.Errorf("没有节点出站")
 	}
@@ -264,21 +265,22 @@ func renderNodeProbeConfig(pn *parsedNode, target *url.URL, port int, password s
 		outbound[k] = v
 	}
 	outbound["tag"] = "probe-node"
-	targetPort := target.Port()
-	if targetPort == "" {
-		targetPort = "443"
-	}
-	rule := map[string]any{"type": "field", "inboundTag": []string{"probe-http"}, "network": "tcp", "port": targetPort, "outboundTag": "probe-node"}
-	if ip := net.ParseIP(target.Hostname()); ip != nil {
-		rule["ip"] = []string{ip.String()}
-	} else {
-		rule["domain"] = []string{"full:" + target.Hostname()}
+	rules := make([]any, 0, len(targets))
+	for _, target := range targets {
+		targetPort := firstNonEmpty(target.url.Port(), "443")
+		rule := map[string]any{"type": "field", "inboundTag": []string{"probe-http"}, "network": "tcp", "port": targetPort, "outboundTag": "probe-node"}
+		if ip := net.ParseIP(target.url.Hostname()); ip != nil {
+			rule["ip"] = []string{ip.String()}
+		} else {
+			rule["domain"] = []string{"full:" + target.url.Hostname()}
+		}
+		rules = append(rules, rule)
 	}
 	return json.Marshal(map[string]any{
 		"log":       map[string]any{"loglevel": "none"},
 		"inbounds":  []any{inbound("probe-http", "127.0.0.1", port, "http", map[string]any{"accounts": []any{map[string]any{"user": "probe", "pass": password}}})},
 		"outbounds": []any{map[string]any{"tag": "blocked", "protocol": "blackhole"}, outbound},
-		"routing":   map[string]any{"domainStrategy": "AsIs", "rules": []any{rule}},
+		"routing":   map[string]any{"domainStrategy": "AsIs", "rules": rules},
 	})
 }
 

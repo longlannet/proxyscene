@@ -26,7 +26,7 @@
   - Telegram 固定端口。应用只需配置一次 HTTP 或 SOCKS5 地址，以后可在节点代理和直连之间切换，网关无需重启。
 - 支持多节点管理：添加、删除、改名、列表、订阅导入与更新、测速、自动选择。
 - 支持节点协议解析：VLESS（含 VLESS Encryption）、VMess、Trojan、Shadowsocks（含 2022）、Hysteria2。
-- 支持按场景选择不同节点。
+- 支持按场景选节点、恢复跟随默认和按用途检测连通性。可选的默认节点故障切换初始关闭。
 - 状态文件带进程锁，避免多个管理进程并发写入造成覆盖。
 - Xray 配置写入前会进行配置测试。
 
@@ -104,6 +104,8 @@ proxyscene/
 - **源码编译**需要 Go。管理器最低为 1.27.5，复现配套 Xray 使用精确的 Go 1.27.5。安装脚本可临时准备工具链。小内存机器建议使用预编译整合包，目标机无需 Go。
 
 ## 快速开始
+
+> **v0.15.0 升级提示**　旧版的节点绑定会原样保留。若希望所有场景一起切换，先用 `sudo proxyscene node list` 核对，再用 `sudo proxyscene node follow all`。
 
 > **从旧版升级的用户请注意**，v0.14.0 起 `tg off` 会开启或保留端口并直连，`tg stop` 才停止监听。如果旧版曾接管 Hermes 或 OpenClaw，请先阅读[旧版迁移](#旧版迁移)。
 
@@ -482,15 +484,38 @@ sudo proxyscene recover
 sudo proxyscene node
 ```
 
-节点菜单提供查看、选用、添加、代理连通性测试、按代理请求延迟选用、改名、删除单个和删除全部节点。节点可用列表序号、完整 ID 或唯一短 ID 选择；列表同时标注默认节点和各场景的实际用途。订阅导入已集中在主菜单的「订阅管理」。
+节点菜单提供查看、选用、添加、代理连通性测试、按代理请求延迟选用、改名、删除单个、删除全部节点和恢复跟随默认。节点可用列表序号、完整 ID 或唯一短 ID 选择；列表同时标注默认节点和各场景的实际用途。订阅导入已集中在主菜单的「订阅管理」。
 
 选用节点时先选节点、再选作用范围，并预览受影响的场景后确认。添加节点默认只保存，首个节点会成为默认节点；已有节点时，可另行确认同时修改默认节点。删除会先展示默认节点及场景的变化，直接回车默认取消。交互期间节点或配置被其他命令改变时，提交会拒绝旧的选择，需重新查看并确认。
 
 删除最后一个节点或选择「8. 删除全部节点」会关闭全局和开发代理。Telegram 若正在使用节点，管理器会停止它的两个入口，避免意外直连。若之前已用 `tg off` 选择直连，入口继续监听。如还有旧版 Telegram 接管，删除最后一个或全部节点也会尝试恢复原配置，可能重启旧网关。删除全部会清空默认节点、场景节点选择和测速记录。订阅地址保留，后续更新订阅可重新导入节点。
 
+**节点使用范围**　`default` 仅更改默认节点。选 `global`、`dev` 或 `telegram` 会单独指定该场景的节点。自 v0.15.0 起，`node use <节点ID> all` 和 `node auto all` 会设定默认节点并解除全部单独绑定。升级保留旧绑定，即使某个绑定恰好与默认相同。更改节点选择不改变场景开关或 Telegram 的直连模式。
+
+节点菜单选 `9` 可以预览恢复跟随后的出口。命令行直接执行，可将 `telegram` 换成 `global`、`dev` 或 `all`。以下命令让 Telegram 跟随当前默认节点。
+
+```bash
+sudo proxyscene node follow telegram
+```
+
+**按用途测速**　`node test [范围]` 仅测量并保存结果，`node auto [范围]` 测量后会选用通过检测且延迟最低的节点。省略范围等同于 `default`。多个目标同时请求，必须全部通过，以最慢一次的请求耗时作为该节点的延迟。
+
+| 范围 | 内置 HTTPS 目标 |
+| --- | --- |
+| `default`、`global` | Google generate_204 |
+| `dev` | GitHub robots.txt 和 npm registry ping |
+| `telegram` | Telegram Bot API 根路径，不使用机器人令牌 |
+| `all` | 上述四个目标，即使某个场景当前关闭 |
+
+```bash
+sudo proxyscene node test telegram
+sudo proxyscene node test dev
+sudo proxyscene node test all
+```
+
 节点测试为每个节点启动独立的临时 Xray 实例，通过该节点实际请求 HTTPS，检查认证、TLS 和转发是否成功。延迟只计算代理请求阶段，包含握手及目标响应时间，不包含临时核心启动时间；不测带宽。「按代理请求延迟选用」会先测试，再展示候选节点和影响范围，确认后才切换。测试过程不切换正在使用的节点或重启主服务。
 
-默认同时测试 3 个节点。小服务器可用 `sudo PROXYSCENE_PROBE_CONCURRENCY=1 proxyscene node test` 降低内存占用，允许值为 1、2 或 3。每批总预算为 2 分钟，单个临时核心启动最多 5 秒，代理请求最多 10 秒。只有证书校验通过、HTTP 2xx 且完整响应不超过 64 KiB 的请求才算成功，不跟随重定向。自定义 `PROXYSCENE_TEST_URL` 时请选择返回较小内容的 HTTPS 检测地址。取消操作或耗尽总预算后不保存本次结果、不切换节点；正常结束、超时或收到中断/终止信号后会回收临时进程与配置。
+默认同时测试 3 个节点。小服务器可用 `sudo PROXYSCENE_PROBE_CONCURRENCY=1 proxyscene node test` 降低内存占用，允许值为 1、2 或 3。每批总预算为 2 分钟，单个临时核心启动最多 5 秒，代理请求最多 10 秒。每个目标均校验证书并要求完整响应不超过 64 KiB。默认要求 HTTP 2xx。仅 Telegram 内置目标还接受指向 `https://core.telegram.org/bots` 的 302，所有请求都不跟随重定向。显式设置 `PROXYSCENE_TEST_URL` 会覆盖本次手动测速的所有目标，要求单个 HTTPS 地址返回 2xx。取消操作或耗尽总预算后不保存本次结果、不切换节点；正常结束、超时或收到中断/终止信号后会回收临时进程与配置。
 
 查看节点列表：
 
@@ -551,6 +576,21 @@ sudo proxyscene node remove --all
 ```bash
 sudo proxyscene node rename '节点ID' '新备注'
 ```
+
+### 默认节点故障切换
+
+默认关闭。可在主菜单选择「6. 状态与连接检测」→「4. 默认节点故障切换」。这个功能会使用本机已保存的其他节点访问检测目标，启用前请确认这些节点都可以作为备用。
+
+```bash
+sudo proxyscene failover status
+sudo proxyscene failover on
+```
+
+启用后由 systemd 计时器约每 5 分钟检查一次默认节点，只检测**已开启代理且跟随默认**的场景所需的内置目标。核心停用或没有符合条件的场景时跳过。指定节点的场景和直连的 Telegram 入口保持原有选择。计时器和手动 `sudo proxyscene failover check` 使用相同逻辑，均忽略 `PROXYSCENE_TEST_URL`。手动检查计入连续失败次数，也可能触发切换。
+
+连续 3 轮失败后，每轮按已保存顺序最多检测 6 个备用节点，每组最多 3 个，选取首个有可用节点的组中通过全部目标且延迟最低的节点。没有可用节点就保留原出口，下轮继续轮换检查。成功、保存状态的代次变化或距离上次失败超过 15 分钟会重置计数。检查过程中场景、节点、核心运行身份或故障切换记录改变时丢弃旧结果。
+
+切换通过原有运行事务提交，可能短暂中断共享 Xray 上的连接。不会自动改成直连，也不会在旧节点恢复后主动切回。可用 `sudo proxyscene failover off` 关闭并移除计时器，当前选用的节点保持不变。
 
 ### 订阅管理
 
@@ -641,7 +681,9 @@ SOCKS : 127.0.0.1:7894
 说明：
 
 - 新登录的 shell 会自动读取 `/etc/profile.d/proxyscene-global-proxy.sh`。
-- 当前已打开的 shell 需要重新登录，或手动 source 对应 profile 文件。
+- 开启后，当前已打开的 shell 需要重新登录或手动 source 对应 profile 文件。关闭后旧终端可能仍保留原代理变量，建议重新登录。
+- v0.15.0 起，登录脚本在保留已有 `no_proxy` 和 `NO_PROXY` 的基础上补充 `localhost`、`127.0.0.1`、`::1`。仅影响遵循这些变量的客户端。其他内网地址按需自行添加。APT 的独立配置、显式指定代理的应用和 Xray 入口规则保持不变。
+- 同时启用开发代理时，目标用户的 Git HTTP(S) 和 npm 配置通常优先于环境变量。关闭开发代理后，工具仍可能使用全局变量。
 - 当前版本的全局代理主要是环境变量和 apt 代理配置，不等同于完整透明代理。
 
 ### 开发代理
@@ -818,7 +860,7 @@ sudo PROXYSCENE_VERSION=v1.0.0 XRAY_RELEASE_BASE=https://mirror.example/proxysce
 | `PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION` | `0` | 默认拒绝订阅链接解析到环回/私网/链路本地/CGNAT 等非公网地址（含重定向跳转），以防 SSRF；订阅托管在内网时设为 `1`。 |
 | `PROXYSCENE_ALLOW_PUBLIC_BIND` | `0` | 代理监听地址默认只允许环回。本地 HTTP/SOCKS 入站无认证，绑定 `0.0.0.0` 或公网 IP 会形成开放代理；确需对外监听时设为 `1`。 |
 | `PROXYSCENE_PROBE_CONCURRENCY` | `3` | 本次测速最多同时启动的临时核心数。允许填写 `1`、`2`、`3`。 |
-| `PROXYSCENE_TEST_URL` | `https://www.google.com/generate_204` | 节点测试、自动择优及 `proxyscene test` 请求的目标地址。节点测试要求 HTTPS，禁止链接凭据；可改为在你的网络环境下更可达的目标。全局代理测试保留 HTTP(S) 兼容。 |
+| `PROXYSCENE_TEST_URL` | `https://www.google.com/generate_204` | 覆盖手动节点测试、自动择优及 `proxyscene test` 的目标地址。故障切换总是按场景使用内置目标。节点测试要求 HTTPS，禁止链接凭据；可改为在你的网络环境下更可达的目标。全局代理测试保留 HTTP(S) 兼容。 |
 
 监听地址、端口、Xray 服务用户、开发目标用户和公开监听开关会在成功的运行变更中写入 `state.json`；编辑节点备注、测速结果以及更新订阅时保留原运行参数；订阅替换若改变正在使用的连接，只同步相应的节点配置。后续普通命令会先读取这些值，再应用本次显式提供且有效的环境覆盖；`boot-restore` 和卸载只使用已提交的持久化值。定位目录/二进制/unit 名称仍由 restore unit 保存，订阅安全开关和测试 URL 不持久化。
 
@@ -850,6 +892,7 @@ sudo PROXYSCENE_TG_HTTP_PORT=17892 PROXYSCENE_TG_SOCKS_PORT=17893 proxyscene tg 
 | `/opt/proxyscene/config.json` | 生成的 Xray 配置。 |
 | `/opt/proxyscene/state.json` | 已提交的节点、场景、订阅、测速状态、运行配置和旧版 Telegram 目标迁移证据；另有 `state.json.bak`。 |
 | `/opt/proxyscene/runtime-transition.json` | 未完成运行事务的固定目标、原值和进度；使用 `proxyscene recover` 恢复，完成后删除。 |
+| `/opt/proxyscene/failover.json` | 启用故障切换时保存连续失败次数和下轮备用节点位置，关闭即删除。 |
 | `/opt/proxyscene/core-loaded.json` | 核心已加载配置的摘要和运行代际证据，用于确认可跳过重复重启。 |
 | `/opt/proxyscene/.state.lock` | 状态文件锁。 |
 | `/opt/proxyscene/installation-ownership.json` | 绑定核心目录、管理程序和两个 systemd unit locator 的安装 ownership。 |
@@ -892,6 +935,8 @@ drop-in、OpenClaw 配置以及对应 journal/backup，保留 root-only 证据�
 | `proxyscene.service` | Xray 主服务。 |
 | `proxyscene-restore.service` | 开机恢复服务；有未完成事务时只续跑固定恢复并返回，否则按保存状态协调场景。 |
 
+仅在开启故障切换后才会添加 `proxyscene-failover.timer` 和 `proxyscene-failover.service`。自定义主服务名时使用相应的前缀。可用 `journalctl -u proxyscene-failover.service -e` 查看检查结果。
+
 没有未完成运行事务时，开机恢复先做只读预检，按保存的全局、开发和 Telegram 模式配置 Xray。旧版 Telegram 接管记录保留到显式清理，开机时不重新发现网关。
 
 常用检查命令：
@@ -920,7 +965,7 @@ sudo proxyscene uninstall
 
 卸载命令会执行：
 
-1. 停止 Telegram 固定端口，恢复仍由旧版托管的 Telegram 配置，关闭开发和全局代理。
+1. 停用并删除已启用的故障切换任务，停止 Telegram 固定端口，恢复仍由旧版托管的 Telegram 配置，关闭开发和全局代理。
 2. 停止并禁用 Xray 主服务。
 3. 停止并禁用开机恢复服务。
 4. 删除对应 systemd unit 文件。
@@ -981,7 +1026,7 @@ gh workflow run Release --ref main -f version="${VERSION:?请先设置待发布�
 ### 发布与验收
 
 1. **构建前**固定当前 `main` 提交，检查 GitHub Latest 与镜像 `latest.json` 的版本身份一致，并按主、次、补丁版本号依次比较，要求候选版本严格递增。读取失败或两端不一致会阻止新发布。
-2. **构建和演练**覆盖模块、格式、普通测试、竞态、静态分析、漏洞扫描及安装脚本。工作流将 amd64、arm64、386、armv7 各构建两次，逐字节比较两套产物并校验。隔离的 Debian systemd 演练覆盖首次安装、从 v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0 升级、事务故障恢复，以及 v0.7.1 缺少历史运行配置时的安全拒绝。Actions 的 `release-set` 和 `release-notes` 保留 7 天。
+2. **构建和演练**覆盖模块、格式、普通测试、竞态、静态分析、漏洞扫描及安装脚本。工作流将 amd64、arm64、386、armv7 各构建两次，逐字节比较两套产物并校验。隔离的 Debian systemd 演练覆盖首次安装、从 v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0、v0.14.0 升级、事务故障恢复，以及 v0.7.1 缺少历史运行配置时的安全拒绝。Actions 的 `release-set` 和 `release-notes` 保留 7 天。
 3. **公开前**先在 `release-mirror` 环境中核对 SSH 主机密钥并验证专用部署身份能通过认证，此时不写入镜像。随后再次检查两端 Latest 的身份和候选版本顺序。仅 `publish` 有 `contents: write` 权限，它复核 `main` 未移动、目标 tag 和 Release 不存在，再创建草稿、上传资产和说明，最后公开并设为 Latest。
 4. **公开后**由只读 `verify` 检查稳定版、不可变状态、Latest、tag 指向的提交和公开说明。工作流比对全部 11 项资产的 GitHub SHA256 摘要，逐个下载与本次构建结果逐字节比较，并校验 `checksums.txt`。
 5. **镜像同步**仅在 `verify` 成功后启动。接收端独立从 GitHub 拉取并校验，发布固定版本目录及元数据。工作流匿名下载并验收全部 11 项资产和元数据后，接收端才原子更新 `latest.json`，随后工作流再次验收。可用 `proxyscene update --check` 复核用户默认看到的版本。
@@ -1069,9 +1114,9 @@ python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
 
 `scripts/verify-release-artifacts.sh` 读取 `DIST`、`VERSION`、`COMMIT` 和 `SOURCE_DATE_EPOCH`，可校验指定架构或默认四架构的完整 Release 产物。每个架构的 Xray 还会按固定 ELF SHA256、实际 Go 版本、精确源码提交/module sum 和完整依赖清单进行绑定，再扫描全部实际导入包；受影响的导入包会阻断构建，不设置漏洞忽略名单。移除符号后的配套核心二进制扫描报告作为保守模块告警清单保留，不能将未导入包直接视为已证明可达。每个 Release 还包含架构无关的 `xray_source_v26.11.9.tar.gz`：它保存构建脚本、固定的 Go 模块文件，以及 Xray 本身和 45 个链接依赖的源码归档、go.mod、代理元数据、模块校验值和独立 SHA256。校验器会将依赖清单与实际 Xray ELF 逐项比较。
 
-`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2、v0.11.0、v0.12.3 或 v0.13.0 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
+`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0 或 v0.14.0 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
 
-CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0、v0.12.3 和 v0.13.0 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。v0.13.0 演练还覆盖旧版 Hermes 和 OpenClaw 接管的保留、显式恢复及中断后的事务补偿。
+CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0、v0.12.3、v0.13.0 和 v0.14.0 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。v0.13.0 演练还覆盖旧版 Hermes 和 OpenClaw 接管的保留、显式恢复及中断后的事务补偿。v0.14.0 演练覆盖旧绑定、固定端口、环回绕过与故障切换计时器。
 
 `scripts/mirror-candidate-integration-test.py` 在一次性 systemd 容器中使用官方 v0.11.0 和候选版本的完整资产，准备本地 TLS 镜像后断开容器外网，验证固定入口首次安装、运行中自更新、完整性检查、防降级及并发拒绝。它只操作本轮临时容器，结束后核对容器与镜像库存；正式发布在公开版本前执行。
 

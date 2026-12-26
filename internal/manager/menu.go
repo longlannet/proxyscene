@@ -96,8 +96,8 @@ func writeMenuSceneSummary(w io.Writer, st *Store) {
 func (a *App) statusMenu() error {
 	for {
 		fmt.Println("\n========== 状态与连接检测 ==========")
-		fmt.Println("1. 查看详细状态\n2. 测试全局代理出网\n3. 查看 Telegram 出口与地址\n0. 返回")
-		choice, err := menuInput("请输入选项 [0-3，q 返回]: ")
+		fmt.Println("1. 查看详细状态\n2. 测试全局代理出网\n3. 查看 Telegram 出口与地址\n4. 默认节点故障切换\n0. 返回")
+		choice, err := menuInput("请输入选项 [0-4，q 返回]: ")
 		if errors.Is(err, errMenuCancelled) || (err == nil && choice == "0") {
 			return nil
 		}
@@ -111,12 +111,33 @@ func (a *App) statusMenu() error {
 			err = a.testProxy()
 		case "3":
 			err = a.telegramStatus()
+		case "4":
+			err = a.failoverMenu()
 		default:
-			fmt.Println("无效选项，请输入 0-3")
+			fmt.Println("无效选项，请输入 0-4")
 		}
 		if err := reportMenuAction(err); err != nil {
 			return err
 		}
+	}
+}
+
+func (a *App) failoverMenu() error {
+	if err := a.failoverCommand(nil); err != nil {
+		fmt.Println(err)
+	}
+	fmt.Println("每 5 分钟检查一次，连续 3 次失败后尝试其他节点。只影响跟随默认的场景。切换时已有连接可能短暂中断。")
+	choice, err := menuInput("1. 启用或修复  2. 关闭  0. 返回 [0-2，q 返回]: ")
+	if err != nil || choice == "0" {
+		return err
+	}
+	switch choice {
+	case "1":
+		return a.failoverCommand([]string{"on"})
+	case "2":
+		return a.failoverCommand([]string{"off"})
+	default:
+		return fmt.Errorf("无效选项，请输入 0-2")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1038,7 +1039,8 @@ func TestGlobalProxyLegacyMigrationRequiresStateEvidenceAndExactPair(t *testing.
 	legacyCfg := a.cfg
 	legacyCfg.GlobalHTTPPort = 18090
 	legacyCfg.GlobalSocksPort = 18094
-	desired := globalProxyDesiredArtifacts(legacyCfg)
+	oldProfile, oldAPT := legacyGlobalProxyArtifactContents(legacyCfg.HTTPAddr(SceneGlobal), legacyCfg.GlobalSocksAddr())
+	desired := map[string][]byte{profile: oldProfile, apt: oldAPT}
 	for _, path := range []string{profile, apt} {
 		if err := os.WriteFile(path, desired[path], 0o644); err != nil {
 			t.Fatal(err)
@@ -1081,7 +1083,7 @@ func TestGlobalProxyLegacyMigrationRequiresStateEvidenceAndExactPair(t *testing.
 }
 
 func TestLegacyGlobalProxyTemplateParserRejectsInconsistentOrUnsafeContent(t *testing.T) {
-	profile, apt := globalProxyArtifactContents("http://127.0.0.1:18090", "socks5h://127.0.0.1:18094")
+	profile, apt := legacyGlobalProxyArtifactContents("http://127.0.0.1:18090", "socks5h://127.0.0.1:18094")
 	if !parseLegacyGlobalProxyArtifacts(profile, apt) {
 		t.Fatal("valid historical custom-port template was rejected")
 	}
@@ -1102,5 +1104,110 @@ func TestLegacyGlobalProxyTemplateParserRejectsInconsistentOrUnsafeContent(t *te
 				t.Fatal("unsafe or inconsistent historical template was accepted")
 			}
 		})
+	}
+}
+
+func TestGlobalProxyLoopbackProfile(t *testing.T) {
+	profile, _ := globalProxyArtifactContents("http://127.0.0.1:18090", "socks5h://127.0.0.1:18094")
+	path := filepath.Join(t.TempDir(), "profile.sh")
+	if err := os.WriteFile(path, profile, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const local = "localhost,127.0.0.1,::1"
+	for _, tc := range []struct {
+		name         string
+		env          []string
+		lower, upper string
+	}{
+		{"unset", nil, local, local},
+		{"empty", []string{"no_proxy=", "NO_PROXY="}, local, local},
+		{"uppercase", []string{"NO_PROXY=example.com"}, "example.com," + local, "example.com," + local},
+		{"lowercase", []string{"no_proxy=service,localhost"}, "service," + local, "service," + local},
+		{"separate", []string{"no_proxy=lab,127.0.0.1", "NO_PROXY=::1,ci"}, "lab,127.0.0.1,localhost,::1", "::1,ci,localhost,127.0.0.1"},
+		{"wildcard", []string{"NO_PROXY=*"}, "*", "*"},
+		{"literal", []string{"no_proxy=foo.localhost,127.0.0.11,::10,$(echo x)", "NO_PROXY=*"}, "foo.localhost,127.0.0.11,::10,$(echo x)," + local, "*"},
+	} {
+		for _, shell := range []string{"/bin/sh", "/bin/bash"} {
+			t.Run(tc.name+"/"+filepath.Base(shell), func(t *testing.T) {
+				// Re-source in the same shell, then check what a child actually inherits.
+				cmd := exec.Command(shell, "-ceu", `
+					. "$1"
+					. "$1"
+					exec /bin/sh -cu 'printf "%s\n" "$no_proxy" "$NO_PROXY" "$http_proxy" "$ALL_PROXY"'
+				`, "profile-test", path)
+				cmd.Env = append([]string{"PATH=/usr/bin:/bin"}, tc.env...)
+				want := tc.lower + "\n" + tc.upper + "\nhttp://127.0.0.1:18090\nsocks5h://127.0.0.1:18094\n"
+				if got, err := cmd.CombinedOutput(); err != nil || string(got) != want {
+					t.Fatalf("sourced profile = %q, err = %v, want %q", got, err, want)
+				}
+			})
+		}
+	}
+}
+
+func TestGlobalProxyUpgradeFromLegacyJournal(t *testing.T) {
+	f, profile, apt := runtimeTransactionFixture(t)
+	f.writeReceipt(f.plan(), nil)
+	a := f.app
+	original := []byte("# original profile\n")
+	if err := os.WriteFile(profile, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyGlobalWithJournal(); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := a.loadGlobalProxyJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldProfile, oldAPT := legacyGlobalProxyArtifactContents(a.cfg.HTTPAddr(SceneGlobal), a.cfg.GlobalSocksAddr())
+	runtimeGlobalArtifact(journal, profile).ManagedContent = oldProfile
+	if err := a.saveGlobalProxyJournal(journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profile, oldProfile, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Upgrading writes the new template before the Store commit. A failed
+	// commit must put the old managed profile and its ownership back together.
+	current := globalProxyDesiredArtifacts(a.cfg)[profile]
+	failure := errors.New("injected store failure")
+	old := runtimePersistStore
+	t.Cleanup(func() { runtimePersistStore = old })
+	runtimePersistStore = func(*App, *Store) error {
+		assertGlobalProxyTestFile(t, profile, current, 0644)
+		return failure
+	}
+	if err := a.commitStoreMutation(f.store, func(*Store) error { return nil }, storeRuntimeSyncAll); !errors.Is(err, failure) {
+		t.Fatalf("missing store failure: %v", err)
+	}
+	runtimePersistStore = old
+	assertGlobalProxyTestFile(t, profile, oldProfile, 0644)
+	assertGlobalProxyTestFile(t, apt, oldAPT, 0644)
+	if err := a.commitStoreMutation(f.store, func(*Store) error { return nil }, storeRuntimeSyncAll); err != nil {
+		t.Fatal(err)
+	}
+	assertGlobalProxyTestFile(t, profile, current, 0644)
+	assertGlobalProxyTestFile(t, apt, oldAPT, 0644)
+	if err := a.restoreGlobalWithJournal(); err != nil {
+		t.Fatal(err)
+	}
+	assertGlobalProxyTestFile(t, profile, original, 0600)
+	if _, err := os.Stat(apt); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected APT file after restore: %v", err)
+	}
+	assertGlobalProxyJournalCopiesAbsent(t, a)
+}
+
+func TestGlobalProxyJournalRejectsNoncanonicalLoopbackProfile(t *testing.T) {
+	profile, apt := globalProxyArtifactContents("http://127.0.0.1:18090", "socks5h://127.0.0.1:18094")
+	for _, modified := range [][]byte{
+		bytes.ReplaceAll(profile, []byte("localhost"), []byte("example.com")),
+		append(bytes.Clone(profile), globalProxyLoopbackProfile...),
+		profile[:len(profile)-1],
+	} {
+		if err := validateGlobalManagedPair(modified, apt, false); err == nil {
+			t.Fatal("accepted a modified loopback template")
+		}
 	}
 }
