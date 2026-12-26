@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mirror bootstrap tests: synthetic releases and fake installers, no host services."""
 import copy
+import errno
 import gzip
 import hashlib
 import io
@@ -223,10 +224,22 @@ private_workspace = lambda: test_original_temp(prefix='proxyscene-bootstrap.', d
 
     def test_os_file_size_limit_stops_writes_without_content_length(self):
         output = self.path / "bounded-download"
-        result = subprocess.run(["/usr/bin/python3", "-c", "import sys; open(sys.argv[1], 'wb').write(b'x' * 100000)", str(output)],
-                                preexec_fn=BOOT.download_limit(100), capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertLessEqual(output.stat().st_size, 100)
+        # Buffered writes can succeed and then fail silently during finalization.
+        # Exercise the exact boundary and report the kernel's error on the next byte.
+        writer = """
+import signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+with open(sys.argv[1], 'wb', buffering=0) as stream:
+    stream.write(b'x' * 100)
+    try:
+        stream.write(b'y')
+    except OSError as exc:
+        sys.exit(exc.errno)
+"""
+        result = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", writer, str(output)],
+                                preexec_fn=BOOT.download_limit(100), capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, errno.EFBIG, result.stderr)
+        self.assertEqual(output.read_bytes(), b'x' * 100)
 
     def test_real_terminal_stdin_is_preserved(self):
         self.files["install.sh"] = ("#!/bin/bash\nset -eu\n[[ -t 0 ]]\nread -r input\nprintf '%s' \"$input\" > '" + str(self.marker) + "'\n").encode()
