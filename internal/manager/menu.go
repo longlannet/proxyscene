@@ -51,7 +51,7 @@ func reportMenuAction(err error) error {
 
 func menuSceneName(scene Scene) string {
 	if scene == SceneTelegram {
-		return "Telegram 服务代理"
+		return "Telegram 出口"
 	}
 	return sceneName(scene)
 }
@@ -81,7 +81,14 @@ func writeMenuSceneSummary(w io.Writer, st *Store) {
 		if st.SceneNodes[scene] != "" && st.SceneNodes[scene] == id {
 			selection = "单独指定"
 		}
-		fmt.Fprintf(w, "  %s：%s；%s（%s）\n", menuSceneName(scene), onOff(st.SceneEnabled[scene]), menuNodeLabel(st, id), selection)
+		mode := onOff(st.SceneEnabled[scene])
+		if scene == SceneTelegram {
+			mode = telegramMode(st)
+			if !st.SceneEnabled[scene] {
+				selection += "，节点未使用"
+			}
+		}
+		fmt.Fprintf(w, "  %s：%s；%s（%s）\n", menuSceneName(scene), mode, menuNodeLabel(st, id), selection)
 	}
 	fmt.Fprintln(w, "连接是否可用，请进入「状态与连接检测」查看或测试。")
 }
@@ -89,7 +96,7 @@ func writeMenuSceneSummary(w io.Writer, st *Store) {
 func (a *App) statusMenu() error {
 	for {
 		fmt.Println("\n========== 状态与连接检测 ==========")
-		fmt.Println("1. 查看详细状态\n2. 测试全局代理出网\n3. 查看 Telegram 接管状态\n0. 返回")
+		fmt.Println("1. 查看详细状态\n2. 测试全局代理出网\n3. 查看 Telegram 出口与地址\n0. 返回")
 		choice, err := menuInput("请输入选项 [0-3，q 返回]: ")
 		if errors.Is(err, errMenuCancelled) || (err == nil && choice == "0") {
 			return nil
@@ -103,10 +110,7 @@ func (a *App) statusMenu() error {
 		case "2":
 			err = a.testProxy()
 		case "3":
-			// Refresh the persisted runtime before inspecting its targets.
-			if _, err = a.loadStore(); err == nil {
-				a.printTelegramTargetStatus()
-			}
+			err = a.telegramStatus()
 		default:
 			fmt.Println("无效选项，请输入 0-3")
 		}
@@ -158,4 +162,27 @@ func (a *App) confirmUninstall() error {
 	// Uninstall reads only persisted runtime settings. Preserve this menu's
 	// explicit overrides if cleanup fails and the operator continues using it.
 	return NewApp(a.cfg).uninstall()
+}
+
+func (a *App) telegramMenu() error {
+	if err := a.telegramStatus(); err != nil {
+		return err
+	}
+	fmt.Println("1. 使用代理节点\n2. 直连（保留入口）\n3. 停止监听（如有旧接管，恢复原配置）\n0. 返回")
+	choice, err := menuInput("请输入选项 [0-3，q 返回]: ")
+	if err != nil {
+		return err
+	}
+	switch choice {
+	case "1":
+		return a.setScene(SceneTelegram, true)
+	case "2":
+		return a.setScene(SceneTelegram, false)
+	case "3":
+		return a.stopTelegram()
+	case "0":
+		return nil
+	default:
+		return fmt.Errorf("无效选项，请输入 0-3")
+	}
 }

@@ -183,7 +183,9 @@ func printMenuNodeChanges(before, after *Store) {
 			kind = "单独指定"
 		}
 		state := "关闭"
-		if after.SceneEnabled[scene] {
+		if scene == SceneTelegram {
+			state = telegramMode(after)
+		} else if after.SceneEnabled[scene] {
 			state = "开启"
 		}
 		fmt.Printf("%s：%s → %s（%s，%s）\n", menuSceneName(scene), menuNodeLabel(before, oldID), menuNodeLabel(after, nextID), kind, state)
@@ -319,7 +321,7 @@ func (a *App) menuRemoveNode(st *Store) error {
 	}
 	fmt.Printf("即将删除：%s\n", menuNodeLabel(st, id))
 	if len(preview.Nodes) == 0 {
-		fmt.Println("这是最后一个节点，删除后所有代理场景均关闭。")
+		fmt.Println("这是最后一个节点，删除后关闭依赖节点的代理，保留已选的 Telegram 直连。")
 	}
 	printMenuNodeChanges(st, preview)
 	ok, err := menuConfirm("确认删除节点？")
@@ -340,7 +342,7 @@ func (a *App) menuRemoveAllNodes(st *Store) error {
 	preview := cloneStore(st)
 	removeAllNodesFromStore(preview)
 	fmt.Printf("即将删除全部 %d 个节点（包括手动添加和订阅导入的节点）。\n", len(st.Nodes))
-	fmt.Println("删除后所有代理场景均关闭，节点选择和测速记录将清空。")
+	fmt.Println("删除后关闭依赖节点的代理，保留已选的 Telegram 直连，节点选择和测速记录将清空。")
 	fmt.Println("订阅地址保留，之后更新订阅可重新导入节点。")
 	printMenuNodeChanges(st, preview)
 	ok, err := menuConfirm("确认删除全部节点？")

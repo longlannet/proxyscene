@@ -70,8 +70,10 @@ func (a *App) help() {
 	fmt.Println("  proxyscene install                  初始化/修复管理服务，并交互录入节点")
 	fmt.Println("  proxyscene install --skip-node      初始化/修复管理服务，不交互录入节点")
 	fmt.Println("  proxyscene                         打开交互菜单")
-	fmt.Println("  proxyscene global|dev|tg           切换场景开关")
+	fmt.Println("  proxyscene global|dev|tg           切换场景开关（tg 在代理和直连之间切换）")
 	fmt.Println("  proxyscene global on|off           显式开启/关闭全局代理")
+	fmt.Println("  proxyscene tg on|off|stop          代理 / 直连（保留入口）/ 停止监听并清理旧接管")
+	fmt.Println("  proxyscene tg status               查看 Telegram 模式与入口地址")
 	fmt.Println("  proxyscene node                    打开节点管理菜单")
 	fmt.Println("  proxyscene node list               查看节点")
 	fmt.Println("  proxyscene node add --stdin [--set-default] [备注]  添加节点，首个节点自动设为默认")
@@ -85,7 +87,7 @@ func (a *App) help() {
 	fmt.Println("  proxyscene subscription adopt <序号或ID> <节点ID...>  关联旧节点到订阅")
 	fmt.Println("  proxyscene node rename '节点ID' '新备注'")
 	fmt.Println("  proxyscene node remove '节点ID'      删除节点（别名：delete）")
-	fmt.Println("  proxyscene node remove --all         删除全部节点并关闭所有代理场景（保留订阅，直接执行）")
+	fmt.Println("  proxyscene node remove --all         删除全部节点并关闭依赖节点的代理（保留订阅和已选的 TG 直连）")
 	fmt.Println("  proxyscene node test               通过各节点请求 HTTPS，检测连通性和延迟")
 	fmt.Println("  proxyscene node auto [范围]         按代理请求延迟自动选用可用节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
 	fmt.Println("  proxyscene node use '节点ID' [范围] 使用指定节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
@@ -108,7 +110,7 @@ func (a *App) menu() error {
 			printMenuSceneSummary(st)
 		}
 		fmt.Println()
-		for i, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
+		for i, scene := range []Scene{SceneGlobal, SceneDev} {
 			action := "开启"
 			if stateErr != nil {
 				action = "状态未知，无法操作："
@@ -117,7 +119,7 @@ func (a *App) menu() error {
 			}
 			fmt.Printf("%d. %s%s\n", i+1, action, menuSceneName(scene))
 		}
-		fmt.Println("\n4. 节点管理\n5. 订阅管理\n6. 状态与连接检测\n7. 程序更新\n8. 安装与维护\n0. 退出")
+		fmt.Println("3. Telegram 出口（代理 / 直连 / 停止）\n\n4. 节点管理\n5. 订阅管理\n6. 状态与连接检测\n7. 程序更新\n8. 安装与维护\n0. 退出")
 		choice, err := menuInput("请输入选项 [0-8，q 退出]: ")
 		if errors.Is(err, errMenuCancelled) || (err == nil && (choice == "0" || choice == "9")) {
 			return nil
@@ -126,15 +128,17 @@ func (a *App) menu() error {
 			return err
 		}
 		switch choice {
-		case "1", "2", "3":
+		case "1", "2":
 			if stateErr != nil {
 				err = fmt.Errorf("无法读取当前状态，请先检查状态读取错误")
 			} else {
-				scene := []Scene{SceneGlobal, SceneDev, SceneTelegram}[int(choice[0]-'1')]
+				scene := []Scene{SceneGlobal, SceneDev}[int(choice[0]-'1')]
 				// Execute the action displayed above, even if another process has
 				// changed the switch since this menu was rendered.
 				err = a.setScene(scene, !st.SceneEnabled[scene])
 			}
+		case "3":
+			err = a.telegramMenu()
 		case "4":
 			err = a.nodeMenu()
 		case "5":
@@ -240,7 +244,7 @@ func (a *App) installWithStore(st *Store, raw string, ensureXray, installMainUni
 		}
 	}
 	mode := storeRuntimeSyncXray
-	if hasEnabledScene(st) || a.runtimeConfigDiffers(st) {
+	if needsXray(st) || a.runtimeConfigDiffers(st) {
 		mode = storeRuntimeSyncAll
 	}
 	if err := commit(st, func(candidate *Store) error {
@@ -265,13 +269,26 @@ func (a *App) sceneCommand(args []string) error {
 	if scene == "tg" {
 		scene = SceneTelegram
 	}
+	if len(args) > 2 {
+		return fmt.Errorf("场景命令只接受一个操作")
+	}
 	if len(args) == 1 || args[1] == "toggle" {
 		return a.toggleScene(scene)
 	}
 	switch args[1] {
 	case "on", "enable", "start":
 		return a.setScene(scene, true)
-	case "off", "disable", "stop":
+	case "status":
+		if scene == SceneTelegram {
+			return a.telegramStatus()
+		}
+		return fmt.Errorf("请使用 proxyscene status 查看场景状态")
+	case "disable", "stop":
+		if scene == SceneTelegram {
+			return a.stopTelegram()
+		}
+		fallthrough
+	case "off":
 		return a.setScene(scene, false)
 	default:
 		return fmt.Errorf("未知场景参数：%s", args[1])
@@ -284,7 +301,7 @@ func (a *App) printSceneStatus(st *Store) {
 	}
 	fmt.Printf("全局代理：%s\n", onOff(st.SceneEnabled[SceneGlobal]))
 	fmt.Printf("开发代理：%s\n", onOff(st.SceneEnabled[SceneDev]))
-	fmt.Printf("电报代理配置开关：%s（连接状态见 status）\n", onOff(st.SceneEnabled[SceneTelegram]))
+	a.printTelegramStatus(st)
 }
 
 func onOff(v bool) string {
@@ -307,7 +324,6 @@ func (a *App) status() error {
 		return err
 	}
 	a.printSceneStatus(st)
-	a.printTelegramTargetStatus()
 	fmt.Printf("核心目录：%s\n", a.cfg.CoreDir)
 	fmt.Printf("Xray：%s\n", a.cfg.XrayBin())
 	fmt.Printf("配置：%s\n", a.cfg.XrayConfig())
@@ -362,7 +378,12 @@ func (a *App) uninstall() error {
 // uninstallWithStore 在调用方持有 Store 锁期间完成整个卸载事务，避免各场景分别
 // 加锁留下可被并发开启命令插入的窗口。
 func (a *App) uninstallWithStore(st *Store) error {
-	if err := disableScenesForUninstall(st, a.setSceneWithStore); err != nil {
+	if err := disableScenesForUninstall(st, func(st *Store, scene Scene, enabled bool) error {
+		if scene == SceneTelegram {
+			return a.setTelegramWithStore(st, false, false)
+		}
+		return a.setSceneWithStore(st, scene, enabled)
+	}); err != nil {
 		fmt.Println("警告：", err)
 		return fmt.Errorf("场景清理失败，已保留 systemd unit 和核心服务：%w", err)
 	}

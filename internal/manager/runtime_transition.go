@@ -200,7 +200,7 @@ func (a *App) validateRuntimeTransition(r *runtimeTransitionRecord) error {
 		}
 	}
 	if r.Resources == nil {
-		if r.Core != nil || len(r.Steps) != 0 || !reflect.DeepEqual(r.Before.RuntimeConfig, r.Candidate.RuntimeConfig) {
+		if r.Core != nil || len(r.Steps) != 0 || r.Before.TelegramListener != r.Candidate.TelegramListener || !reflect.DeepEqual(r.Before.RuntimeConfig, r.Candidate.RuntimeConfig) {
 			return fmt.Errorf("纯状态事务不能包含运行态变更")
 		}
 		return nil
@@ -308,7 +308,7 @@ func (a *App) planRuntimeMutation(before, candidate *Store, mode storeRuntimeSyn
 	if err != nil {
 		return nil, err
 	}
-	if before.RuntimeConfig == nil && (hasEnabledScene(before) || len(before.TelegramTargets) > 0 || owned[SceneGlobal] || owned[SceneDev] || owned[SceneTelegram]) {
+	if before.RuntimeConfig == nil && (needsXray(before) || len(before.TelegramTargets) > 0 || owned[SceneGlobal] || owned[SceneDev] || owned[SceneTelegram]) {
 		return nil, fmt.Errorf("旧运行状态缺少 RuntimeConfig，拒绝猜测历史配置；已保留配置和 ownership，请先核对迁移证据")
 	}
 	next := NewApp(a.cfg)
@@ -343,18 +343,27 @@ func (a *App) planRuntimeMutation(before, candidate *Store, mode storeRuntimeSyn
 		return nil, err
 	}
 	scenes := []Scene{}
-	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
+	for _, scene := range []Scene{SceneGlobal, SceneDev} {
 		changed := before.SceneEnabled[scene] != candidate.SceneEnabled[scene]
 		requested := scopedRuntimeScene(mode) == scene
-		reconcile := mode == storeRuntimeSyncAll && (candidate.SceneEnabled[scene] || owned[scene] || (scene == SceneTelegram && len(before.TelegramTargets) > 0))
+		reconcile := mode == storeRuntimeSyncAll && (candidate.SceneEnabled[scene] || owned[scene])
 		configChanged := runtimeSceneChanged(old.cfg, next.cfg, scene) && (candidate.SceneEnabled[scene] || owned[scene])
 		if changed || requested || reconcile || configChanged {
 			scenes = append(scenes, scene)
 		}
 	}
 	plan := &runtimeMutationPlan{beforeApp: old, candidateApp: next}
-	if slices.Contains(scenes, SceneTelegram) {
-		plan.telegram, err = next.planTelegramTransition(before, candidate)
+	// The fixed listener is entirely part of the core. External Telegram
+	// resources are only needed to release an existing legacy installation.
+	release, err := old.telegramReleaseRequired(before, candidate, next.cfg, owned[SceneTelegram], mode)
+	if err != nil {
+		return nil, err
+	}
+	if release {
+		scenes = append(scenes, SceneTelegram)
+		planningStore := cloneStore(candidate)
+		planningStore.RuntimeConfig = before.RuntimeConfig
+		plan.telegram, err = next.planTelegram(planningStore, false)
 		if err != nil {
 			return nil, err
 		}
@@ -439,14 +448,10 @@ func (a *App) executeRuntimeStep(p *runtimeMutationPlan, name string) error {
 		defer func() { p.candidateApp.userFiles = nil }()
 	}
 	if scene == SceneTelegram {
-		if p.record.Candidate.SceneEnabled[scene] {
-			_, err := p.candidateApp.applyTelegramPlan(p.execution, p.telegram)
-			return err
-		}
 		return p.candidateApp.restoreTelegramPlan(p.execution, p.telegram)
 	}
 	if p.record.Candidate.SceneEnabled[scene] {
-		return p.candidateApp.applyScene(p.execution, scene)
+		return p.candidateApp.applyScene(scene)
 	}
 	return p.candidateApp.restoreScene(p.execution, scene)
 }
@@ -775,7 +780,7 @@ func (a *App) preflightInstallation(before *Store, raw string) error {
 	if err != nil {
 		return err
 	}
-	if before.RuntimeConfig == nil && !hasEnabledScene(before) && len(before.TelegramTargets) == 0 && !owned[SceneGlobal] && !owned[SceneDev] && !owned[SceneTelegram] {
+	if before.RuntimeConfig == nil && !needsXray(before) && len(before.TelegramTargets) == 0 && !owned[SceneGlobal] && !owned[SceneDev] && !owned[SceneTelegram] {
 		config, err := readCoreFile(a.cfg.XrayConfig())
 		if err != nil {
 			return err

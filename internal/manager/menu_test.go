@@ -69,7 +69,7 @@ func TestMenuSceneSummaryResolvesDefaultAndDedicatedNodes(t *testing.T) {
 	for _, want := range []string{
 		"全局代理：已开启；默认节点 [default]（跟随默认）",
 		"开发代理：已关闭；独立节点 [dedicated]（单独指定）",
-		"Telegram 服务代理：已关闭；默认节点 [default]（跟随默认）",
+		"Telegram 出口：已停止；默认节点 [default]（跟随默认，节点未使用）",
 	} {
 		if !strings.Contains(output.String(), want) {
 			t.Fatalf("missing effective selection %q: %s", want, output.String())

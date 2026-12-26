@@ -76,7 +76,7 @@ func TestNodeRemoveAllMenuAndCommandCommitOnce(t *testing.T) {
 				t.Fatal("deletion preview exposed subscription credentials")
 			}
 			if route == "menu" {
-				for _, want := range []string{"8. 删除全部节点", "即将删除全部 2 个节点", "所有代理场景均关闭", "订阅地址保留"} {
+				for _, want := range []string{"8. 删除全部节点", "即将删除全部 2 个节点", "关闭依赖节点的代理，保留已选的 Telegram 直连", "订阅地址保留"} {
 					if !strings.Contains(output, want) {
 						t.Fatalf("missing deletion preview %q: %s", want, output)
 					}

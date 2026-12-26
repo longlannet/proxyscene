@@ -477,6 +477,8 @@ type Store struct {
 	Subscriptions   []string               `json:"subscriptions"`
 	SpeedResults    map[string]SpeedResult `json:"speed_results"`
 	TelegramTargets []string               `json:"telegram_targets,omitempty"`
+	// TelegramListener keeps the local ports open even when the upstream proxy is off.
+	TelegramListener bool `json:"telegram_listener,omitempty"`
 }
 
 func newStore() *Store {

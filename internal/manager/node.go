@@ -1430,6 +1430,14 @@ func removeAllNodesFromStore(st *Store) {
 	st.DefaultNodeID = ""
 	clear(st.SceneNodes)
 	clear(st.SpeedResults)
+	disableNodeRoutes(st)
+}
+
+func disableNodeRoutes(st *Store) {
+	// Losing a proxy node must never silently route that traffic directly.
+	if st.SceneEnabled[SceneTelegram] {
+		st.TelegramListener = false
+	}
 	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
 		st.SceneEnabled[scene] = false
 	}
@@ -1460,10 +1468,8 @@ func removeNodeFromStore(st *Store, id string) error {
 		}
 	}
 	delete(st.SpeedResults, id)
-	if len(st.Nodes) == 0 && hasEnabledScene(st) {
-		st.SceneEnabled[SceneGlobal] = false
-		st.SceneEnabled[SceneDev] = false
-		st.SceneEnabled[SceneTelegram] = false
+	if len(st.Nodes) == 0 {
+		disableNodeRoutes(st)
 	}
 	return nil
 }

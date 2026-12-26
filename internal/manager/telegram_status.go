@@ -224,3 +224,44 @@ func (a *App) printTelegramTargetStatus() {
 	writeTelegramTargetStatuses(&text, rows, err)
 	fmt.Print(text.String())
 }
+
+func (a *App) telegramStatus() error {
+	pending, err := a.hasRuntimeTransition()
+	if err != nil {
+		return err
+	}
+	if pending {
+		fmt.Println("警告：有未完成事务，保存的配置可能与运行状态不同。请先执行 proxyscene recover")
+	}
+	// Report the committed address, regardless of this shell's overrides.
+	view := NewApp(a.cfg)
+	st, err := view.loadStoreForBoot()
+	if err != nil {
+		return err
+	}
+	view.printTelegramStatus(st)
+	return nil
+}
+
+func (a *App) printTelegramStatus(st *Store) {
+	cfg := a.cfg
+	if st.RuntimeConfig != nil {
+		cfg = st.RuntimeConfig.applyTo(cfg)
+	}
+	fmt.Printf("Telegram 出口（已保存）：%s\n", telegramMode(st))
+	if st.SceneEnabled[SceneTelegram] {
+		fmt.Println("节点：", menuNodeLabel(st, st.selectedNodeID(SceneTelegram)))
+	}
+	fmt.Printf("HTTP：%s\nSOCKS5：%s\n", cfg.HTTPAddr(SceneTelegram), cfg.TGSocksAddr())
+	owned, err := a.legacyTelegramJournal()
+	if err != nil {
+		fmt.Println("旧版接管状态无法确认：", err)
+	}
+	if owned || legacyTelegramStore(st) {
+		fmt.Println(errLegacyTelegram)
+		a.printTelegramTargetStatus()
+		return
+	}
+	fmt.Println("Hermes 的 telegram.proxy_url 和 OpenClaw 的 channels.telegram.proxy 可填上面的 HTTP 地址。")
+	fmt.Println("此处仅显示配置，不检测 Telegram 连通性。")
+}
