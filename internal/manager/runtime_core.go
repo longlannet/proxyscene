@@ -344,7 +344,7 @@ func (a *App) planCoreRuntime(st *Store) (*runtimeCorePlan, error) {
 	if err := a.ensureXrayInstalled(); err != nil {
 		return nil, err
 	}
-	p := &runtimeCorePlan{Enabled: hasEnabledScene(st)}
+	p := &runtimeCorePlan{Enabled: needsXray(st)}
 	var err error
 	if p.Identity, err = coreLookupIdentity(a.cfg.XrayServiceUser); err != nil {
 		return nil, fmt.Errorf("核心服务身份不可用，请先完成服务账号安装：%w", err)

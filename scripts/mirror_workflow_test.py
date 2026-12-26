@@ -1,6 +1,8 @@
 """Execute the actual workflow shell blocks with isolated command fixtures."""
 
+import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -173,6 +175,41 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
                 result = self.execute(step, RELEASE_WORKFLOW)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true", result.stderr)
+
+    def test_systemd_baselines_match_installer_pins_and_public_summary(self):
+        canary = block("Disposable systemd and mirror install and baseline upgrade canaries", RELEASE_WORKFLOW)
+        versions = re.search(r"^versions=\(([^)]+)\)", canary, re.M)[1].split()
+        digests = re.search(r"^digests=\(([^)]+)\)", canary, re.M)[1].split()
+        self.assertEqual(len(versions), len(digests))
+        self.assertEqual(len(set(versions)), len(versions))
+        pins = dict(zip(versions, digests))
+        self.assertEqual(pins["v0.13.0"], "424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2")
+        # Run only the digest lookup, outside both container entry points.
+        script = Path(__file__).with_name("systemd-integration-test.sh").read_text()
+        lookup = script[:script.index("require_command() {")] + 'upgrade_baseline_identity "$1"\n'
+        for tag, digest in pins.items():
+            self.assertRegex(digest, r"^[a-f0-9]{64}$")
+            result = subprocess.run(["bash", "-c", lookup, "lookup", digest], env=self.environment,
+                                    text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split()[0], tag)
+            if tag == "v0.13.0":
+                self.assertEqual(result.stdout.split()[1], "1.27.5")
+
+        evidence = self.root / "proxyscene-systemd-canary-evidence"
+        evidence.mkdir()
+        for code in (None, 1, 0):
+            if code is not None:
+                (evidence / "v0.13.0.json").write_text(json.dumps({"exit_code": code, "log": "fixture-private"}))
+            result = self.execute("Prepare minimal release canary summary", RELEASE_WORKFLOW)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = (self.root / "proxyscene-release-canary-summary.json").read_text()
+            self.assertNotIn("fixture-private", summary)
+            checks = [item for item in json.loads(summary)["checks"] if item["name"].startswith("systemd-baseline-")]
+            self.assertEqual([item["name"] for item in checks], ["systemd-baseline-" + tag for tag in versions])
+            check = checks[versions.index("v0.13.0")]
+            self.assertEqual(check, {"name": "systemd-baseline-v0.13.0", "executed": code is not None,
+                                     "passed": code == 0, "exit_code": code})
 
     def test_release_and_retry_use_the_same_worker_and_only_named_mirror_secrets(self):
         expected_secrets = {

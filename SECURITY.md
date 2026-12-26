@@ -35,7 +35,7 @@ unused. An unavailable or inconsistent channel blocks publication.
 Checks include module verification, formatting, normal and race tests, static and vulnerability
 analysis, two byte-for-byte matching builds for each of four architectures, and exact archive
 and checksum validation. Disposable Debian systemd tests cover upgrades from v0.8.0, v0.9.2,
-v0.11.0 and v0.12.3, plus safe refusal of v0.7.1 installations lacking historical runtime
+v0.11.0, v0.12.3 and v0.13.0, plus safe refusal of v0.7.1 installations lacking historical runtime
 configuration. The workflow retains the `release-set` and `release-notes` artifacts for seven days.
 
 After the build and tests, a read-only job uses the `release-mirror` environment to check the
@@ -219,76 +219,51 @@ either fixed path without a valid journal. If an operator changes a managed regu
 state is durably reclassified as the new original before the other target is restored, then ownership
 is released without overwriting the operator's content.
 
-Hermes uses a separate root-only, generation-numbered journal with a durable backup and one entry
-per direct systemd drop-in. The journal is prepared before the write and released only after the
-correct daemon reload and service restart. Missing ownership never authorizes deletion; an
-operator-modified drop-in is preserved. OpenClaw similarly journals the exact JSON container and
-original value before using compare-and-swap writes. `state.json.telegram_targets` is migration
-evidence for legacy drop-ins only; legacy shared environment files are retained when exclusive
-ownership cannot be proved.
+### Telegram listeners
 
-Telegram injection is accepted only when the effective runtime can be bound to the managed value.
-For Hermes, an effective `NO_PROXY`/`no_proxy` entry matching `api.telegram.org`, `*`, or a public
-IPv4 address/CIDR that can match a runtime DoH fallback would override `TELEGRAM_PROXY`; such targets
-are rejected. Unit, manager, `PassEnvironment`, `UnsetEnvironment`, and `ExecStart` semantics are
-combined, and any effective `EnvironmentFile` is rejected because its contents cannot be proven from
-the merged unit. Active systemd specifiers, `ExecStart` `$` expansion, effective `ExecCondition`,
-`ExecStartPre`, or `ExecStartPost` hooks, `PAMName`, `DynamicUser`,
-`ProtectHome`, and root/bind/image/extension/tmpfs/inaccessible file-namespace redirection are also
-rejected because they make the modeled identity, environment, argv, or host file view ambiguous.
-The service identity, `HERMES_HOME`, active profile, and gateway project root must be
-bound before the profile, operator, project, and `/etc/hermes` dotenv files are checked. Those files
-must not redeclare proxy, bypass, fallback-IP, home, or managed-directory routing variables. The
-post-write check also requires the final `TELEGRAM_PROXY` to equal the managed URL.
-Automatic management requires a single default profile, with no named profile directories or symlinks.
-Hermes 0.21.5 can multiplex automatically and retires the explicit false setting, while secondary
-profiles do not reliably inherit process-level Telegram secrets. Named active profiles and explicit
-multiplex activation are therefore rejected, including during recovery. Bypass checks cover Unicode
-whitespace, wildcard apexes, scheme-relative hosts, and IPv4 dotted netmasks/hostmasks. Dotenv key
-checks cover the Python/Node whitespace rules and reject ambiguous route declarations.
-Hermes installation and configuration directories are identified independently from the effective
-service executable and the bound user's `HERMES_HOME`. Supported layouts are the existing
-`<Hermes root>/hermes-agent` checkout and the official `/usr/local/lib/hermes-agent` system install.
-The latter may serve a non-root user, but its project and virtual-environment directories must exist,
-be root-owned and not be group/world writable, with no symlink directory components. Its optional
-project `.env` uses the same root-owned, bounded, no-follow reader as managed configuration and the
-same routing-key checks as user dotenv files. A missing project is an error, not an absent optional file.
-System-install interpreter paths may contain leaf symlinks and uv directory symlinks. Resolution uses
-descriptor-relative, no-follow component checks with a finite hop limit: every link, traversed directory,
-and final executable must be root-owned, and directories/files cannot be group/world writable.
-Noncanonical link targets and cycles fail closed. Project and configuration paths retain their separate
-no-symlink rules. This retains the trust assumption of an
-administrator-maintained official installation; it is not a general proof of arbitrary Python `.pth`
-hooks or import finders. Runtime validation does not execute the target interpreter for discovery.
-The current layout is revalidated for each operation; the ownership journal continues to track only
-proxyscene's managed configuration and user identity.
-The managed Hermes drop-in also sets `PYTHONSAFEPATH=1`, and the post-restart check requires that
-exact final value. This prevents `python -m hermes_cli.main` from prepending `WorkingDirectory` to
-the module search path; conflicting unit, manager, dotenv, or secret-source declarations fail closed.
-`HERMES_S6_SUPERVISED_CHILD` is treated as a routing selector too because it changes active-profile
-resolution before application dotenv loading. Hermes dotenv data is decoded only as valid UTF-8 or
-BOM-tagged UTF-16; UTF-32, untagged NUL-padded data, invalid UTF-8/latin1 fallback, and a routing key
-that Hermes' sanitizer can split out of a preceding value all fail closed. `PYTHONHOME`, `PYTHONPATH`,
-`NODE_OPTIONS`, `NODE_PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `LD_AUDIT` are rejected for the
-applicable runtime because they can change the code loaded after argv validation.
-For OpenClaw, every effective `ExecStart` must directly invoke an absolute clean `node`/`nodejs`
-executable, an absolute clean path ending in `/openclaw/dist/index.js`, and the immediate `gateway`
-argument. Shell, `env`, `chroot`, and other wrappers are not accepted. The effective unit must also
-declare the expected user `HOME` and no config-selection environment, `--profile`, `--dev`, or
-`EnvironmentFile`. The default OpenClaw `.env` files and JSON
-configuration are checked for path selectors, shell environment import, and `$include`. Account-level
-Telegram `proxy` values are rejected because they override `channels.telegram.proxy` after account
-configuration merging. If the canonical `~/.openclaw/openclaw.json` is absent while one of OpenClaw's
-legacy default candidates is active, management is rejected because the journal does not span config
-paths. These checks deliberately fail closed instead of claiming partial injection.
-Hermes bridges top-level scalar values from both the active profile and managed `/etc/hermes/config.yaml`
-into the process environment. Any managed routing key at that level is rejected, and the managed file
-must be a root-owned, non-group/world-writable regular file reached without symlinks. `config.yaml`
-secret sources are likewise rejected unless their enabled mapping can be proven not to inject any
-managed routing variable after the dotenv and systemd checks have completed.
+Starting with v0.14.0, Telegram clients opt in by configuring an HTTP or SOCKS5 proxy
+in the application. The listeners default to `127.0.0.1:7892` and `127.0.0.1:7893`.
+A fresh installation leaves both closed. Both listeners are unauthenticated and accept
+destinations beyond Telegram. Any process that can reach them may use them. Keep them
+on loopback and restrict access if you deliberately enable a non-loopback bind.
 
-Current Dev backups and per-user Hermes/OpenClaw journal entries bind the username to its numeric uid,
-primary gid, and normalized home. The identity is revalidated before user-home access, drop-in
+`tg on` routes both listeners through the selected node. A missing or invalid node
+configuration causes activation to fail. There is no automatic fallback to direct
+routing. A failed switch can leave the previous mode in effect, including direct mode.
+Check `tg status` and any outstanding transaction before sending sensitive traffic.
+Application bypass rules or an alternate client configuration may still send traffic
+outside these listeners.
+
+**`tg off` explicitly enables direct egress.** It opens or keeps both listeners active
+even without a node and forwards requests through Xray's `freedom` outbound. Destinations
+can see the host's egress address. Removing the last node closes listeners that depended
+on that node and leaves an explicitly selected direct mode active. Use `tg stop` or
+`tg disable` to close both listeners. Before stopping Xray or uninstalling, remove or restore the proxy address
+in each application. A different local process could later bind a vacated port.
+
+### Migrating older Telegram integrations
+
+Ordinary listener switches do not discover gateways, change their configuration or
+restart them. If a previous release managed Hermes or OpenClaw, prefer running `tg off`
+with **the old version** before upgrading. Otherwise, installation and normal boot
+restore preserve existing management records. Use `tg stop` with v0.14.0 to release them
+before selecting a listener mode. Removing the last node or uninstalling also triggers
+legacy cleanup. Use a separate management session because cleanup and transaction
+recovery may reload or restart a previously managed gateway.
+
+Legacy cleanup checks the recorded service and user identity, the managed contents
+and the original runtime settings. Only a journal-bound Hermes drop-in or a verified
+historical template may be removed. Shared environment files are retained when exclusive
+ownership cannot be proved. OpenClaw restoration uses compare-and-swap writes and the
+original proxy value and container structure recorded for the shared user configuration.
+The manager retains recovery evidence if the identity or configuration has changed or
+the service outcome is uncertain. Never discard the journals, their backups or
+`runtime-transition.json` to bypass a failed check.
+
+### User identities
+
+Current Dev backups and legacy per-user Hermes/OpenClaw journal entries bind the username
+to its numeric uid, primary gid, and normalized home. The identity is revalidated before user-home access, drop-in
 changes, user daemon reloads, or service restarts. If an account is deleted and recreated under the
 same name, or its gid/home changes, proxyscene fails closed, preserves the ownership record, does not
 touch the new home, and does not restart the new account's same-named service.

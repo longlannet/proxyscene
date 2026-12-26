@@ -23,7 +23,7 @@
 - 支持三类代理场景：
   - 全局代理：写入系统 profile 和 apt 代理配置。
   - 开发代理：为目标用户设置 git/npm 代理，并在关闭时恢复。
-  - Telegram 服务代理：为 Hermes systemd 服务注入专用环境，并事务化托管用户级 OpenClaw 的 Telegram 配置。
+  - Telegram 固定端口。应用只需配置一次 HTTP 或 SOCKS5 地址，以后可在节点代理和直连之间切换，网关无需重启。
 - 支持多节点管理：添加、删除、改名、列表、订阅导入与更新、测速、自动选择。
 - 支持节点协议解析：VLESS（含 VLESS Encryption）、VMess、Trojan、Shadowsocks（含 2022）、Hysteria2。
 - 支持按场景选择不同节点。
@@ -82,6 +82,7 @@ proxyscene/
         ├── systemd.go
         ├── telegram_discovery.go
         ├── telegram_journal.go
+        ├── telegram_listener.go
         ├── telegram_runtime.go
         ├── types.go
         ├── update.go
@@ -103,6 +104,8 @@ proxyscene/
 - **源码编译**需要 Go。管理器最低为 1.27.5，复现配套 Xray 使用精确的 Go 1.27.5。安装脚本可临时准备工具链。小内存机器建议使用预编译整合包，目标机无需 Go。
 
 ## 快速开始
+
+> **从旧版升级的用户请注意**，v0.14.0 起 `tg off` 会开启或保留端口并直连，`tg stop` 才停止监听。如果旧版曾接管 Hermes 或 OpenClaw，请先阅读[旧版迁移](#旧版迁移)。
 
 不要把 mutable `main` 分支脚本通过管道直接交给 root shell，也不要把节点或订阅 URL 放进命令参数。
 下面的 Release bootstrap 示例要求验证机已有 `curl`、`jq` 和 `sha256sum`。
@@ -311,11 +314,14 @@ sudo proxyscene global on
 sudo proxyscene dev on
 ```
 
-开启 Telegram 服务代理：
+使用所选节点启用 Telegram 固定端口。第一次使用时，按[应用配置](#应用配置)把客户端指向本机 HTTP `127.0.0.1:7892` 或 SOCKS5 `127.0.0.1:7893`。
 
 ```bash
 sudo proxyscene tg on
+sudo proxyscene tg status
 ```
+
+也可以先用 `sudo proxyscene tg off` 启用直连，无需节点。若不再使用这两个端口，先恢复应用配置，再运行 `sudo proxyscene tg stop`。
 
 查看当前状态：
 
@@ -372,13 +378,13 @@ sudo proxyscene node import --stdin
 sudo proxyscene
 ```
 
-主页显示三个场景的配置开关、各自选用的节点，以及节点是「跟随默认」还是「单独指定」。开关项直接显示即将执行的动作，例如「开启全局代理」或「关闭全局代理」。
+主页显示全局、开发和 Telegram 三个场景的状态、节点选择，以及节点是「跟随默认」还是「单独指定」。开关项直接显示即将执行的动作，例如「开启全局代理」或「关闭全局代理」。
 
 | 输入 | 操作 |
 | --- | --- |
 | `1` | 开启或关闭全局代理 |
 | `2` | 开启或关闭开发代理 |
-| `3` | 开启或关闭 Telegram 服务代理 |
+| `3` | Telegram 出口（代理 / 直连 / 停止），进入后选择 `1` 代理、`2` 直连或 `3` 停止 |
 | `4` | 节点管理 |
 | `5` | 订阅管理 |
 | `6` | 状态与连接检测 |
@@ -386,7 +392,7 @@ sudo proxyscene
 | `8` | 安装与维护：初始化/修复管理服务、卸载服务 |
 | `0` / `q` | 退出（兼容原来的 `9`） |
 
-子菜单使用 `0` 或 `q` 返回；输入结束时取消当前操作。主页不会自动测速或发起网络连通性检查，需要时在「状态与连接检测」中手动执行。Telegram 的配置开关只表示代理配置意图，实际连接和服务状态应查看诊断结果。
+子菜单使用 `0` 或 `q` 返回；输入结束时取消当前操作。主页不会自动测速或发起网络连通性检查，需要时在「状态与连接检测」中手动执行。`sudo proxyscene tg status` 可查看 Telegram 的模式与入口地址。收发是否正常请在应用中确认。
 
 维护菜单中的卸载会关闭已托管的代理、移除 systemd 服务，并保留数据目录。程序会先说明影响，只有明确确认才执行；直接回车、`q` 或输入结束均不会卸载。
 
@@ -401,7 +407,7 @@ sudo proxyscene install --skip-node
 
 ### 检查更新与升级程序
 
-升级前先运行 `sudo proxyscene status` 并备份核心目录及受管用户配置。发现未完成的运行事务时，先用原版本执行 `sudo proxyscene recover`。升级到 [v0.13.0](docs/releases/v0.13.0.md) 前还要先切换不兼容的活动节点。新版文件会在服务初始化前提交，初始化失败时仍会保留。
+升级前先运行 `sudo proxyscene status` 并备份核心目录及受管用户配置。发现未完成的运行事务时，先用原版本执行 `sudo proxyscene recover`。如有旧版 Telegram 接管记录，建议在**升级前**用旧版执行 `sudo proxyscene tg off`，详见[旧版迁移](#旧版迁移)。从 v0.13.0 以前的版本升级，还要按 [v0.13.0 升级说明](docs/releases/v0.13.0.md) 先切换不兼容的活动节点。新版文件会在服务初始化前提交，初始化失败时仍会保留。
 
 ```bash
 proxyscene update --check                    # 只读检查，显示当前版本、最新正式版本和更新说明
@@ -419,7 +425,7 @@ v0.10.0 的旧自更新仍依赖 GitHub；首次升级到 v0.11.0 可使用上�
 
 自动升级只接受高于当前版本的正式稳定版本，没有强制降级参数。`dev`、缺少 commit 或从已配置安装路径之外运行的程序不能自动安装更新；应先使用经过验证的 Release bundle 完成安装。相同版本的 commit 身份不一致也会拒绝继续。升级前还会检查正在运行的程序与安装文件是否一致；安装器取得安装锁后再次核对原程序 SHA256，防止另一个进程已经升级后，旧进程又覆盖它。
 
-升级保留四个安装定位配置：`PROXYSCENE_MANAGER_DIR`、`PROXYSCENE_SWITCH_BIN`、`PROXYSCENE_SYSTEMD_SERVICE_NAME` 和 `PROXYSCENE_BOOT_RESTORE_SERVICE_NAME`。端口、代理目标等运行配置从已有状态文件读取，不继承本次调用环境中的临时运行参数。自定义安装应沿用安装时的定位配置。升级包含 bundle 内的固定 Xray，并会执行管理服务初始化，可能重启相关服务；它不是只替换一个命令文件。
+升级保留四个安装定位配置：`PROXYSCENE_MANAGER_DIR`、`PROXYSCENE_SWITCH_BIN`、`PROXYSCENE_SYSTEMD_SERVICE_NAME` 和 `PROXYSCENE_BOOT_RESTORE_SERVICE_NAME`。端口、开发用户等运行配置从已有状态文件读取，不继承本次调用环境中的临时运行参数。自定义安装应沿用安装时的定位配置。升级包含 bundle 内的固定 Xray，并会执行管理服务初始化，可能重启相关服务；它不是只替换一个命令文件。
 
 下载和验证在管理目录内的 root-only 临时目录中完成，正常结束时清理。安装器启动前失败不会替换正式文件；文件替换阶段失败会由既有文件事务尝试回滚。如果文件已提交、后续管理服务初始化失败，新程序和配套文件会保留。此时先运行 `proxyscene version` 确认版本；若有未完成运行事务，先执行 `sudo proxyscene recover`。修复提示的问题后再执行 `sudo proxyscene install --skip-node`，不能将失败理解为整套系统已回到旧版。主菜单一旦启动安装器，无论成功或失败都会退出，后续操作须重新打开程序，避免旧进程继续写入新版状态。
 
@@ -427,6 +433,7 @@ v0.10.0 的旧自更新仍依赖 GitHub；首次升级到 v0.11.0 可使用上�
 
 ```bash
 sudo proxyscene status
+sudo proxyscene tg status    # 仅查看 Telegram
 ```
 
 ### 场景开关
@@ -436,8 +443,9 @@ sudo proxyscene global on
 sudo proxyscene global off
 sudo proxyscene dev on
 sudo proxyscene dev off
-sudo proxyscene tg on
-sudo proxyscene tg off
+sudo proxyscene tg on        # 使用 Telegram 所选节点，未单独指定时使用默认节点
+sudo proxyscene tg off       # 保留或启用固定端口，改为直连
+sudo proxyscene tg stop      # 停止监听 Telegram 端口
 ```
 
 也可以不带 `on` / `off`，直接切换当前状态：
@@ -445,14 +453,14 @@ sudo proxyscene tg off
 ```bash
 sudo proxyscene global
 sudo proxyscene dev
-sudo proxyscene tg
+sudo proxyscene tg           # 等价于 sudo proxyscene tg toggle
 ```
 
-单独切换场景会协调该场景和共享的 Xray 核心；同时显式修改了其他场景的端口、用户或目标等运行参数时，已启用或仍有接管记录的相应场景也会纳入计划。只更换上游节点时主要更新 Xray，Telegram 客户端的托管配置未变就不会因此重启网关。
+切换场景时，管理器会协调该场景和共享的 Xray 核心。若同时显式更改其他场景的端口或用户，相关场景也可能纳入计划。Telegram 固定端口切换出口时不会改写应用配置或重启网关。Xray 重新加载配置时，已有连接可能需要重连。
 
 ### 运行事务与故障恢复
 
-运行变更先按影响范围完成目标发现、身份与 ownership 校验、场景资源检查，再用私有临时配置验证 Xray。预检无法确认目标或历史状态时会停止，不先改写正式核心配置、场景代理文件或协调服务。配置、文件或身份在规划后变化也会拒绝继续；错误会保留具体原因。
+运行变更先按影响范围完成身份与 ownership 校验、场景资源检查，再用私有临时配置验证 Xray。预检无法确认目标或历史状态时会停止，不先改写正式核心配置、场景代理文件或协调服务。配置、文件或身份在规划后变化也会拒绝继续；错误会保留具体原因。
 
 执行前，程序在核心目录保存 `runtime-transition.json`，固定本次涉及的目标、原值和执行进度。执行失败时只补偿已经开始的步骤。若补偿或最终提交确认未完成，记录会保留，新的状态修改和初始化会拒绝继续。按照提示处理冲突后执行：
 
@@ -476,7 +484,9 @@ sudo proxyscene node
 
 节点菜单提供查看、选用、添加、代理连通性测试、按代理请求延迟选用、改名、删除单个和删除全部节点。节点可用列表序号、完整 ID 或唯一短 ID 选择；列表同时标注默认节点和各场景的实际用途。订阅导入已集中在主菜单的「订阅管理」。
 
-选用节点时先选节点、再选作用范围，并预览受影响的场景后确认。添加节点默认只保存，首个节点会成为默认节点；已有节点时，可另行确认同时修改默认节点。删除会先展示默认节点及场景的变化，删除最后一个节点或选择「8. 删除全部节点」会关闭所有代理场景，直接回车默认取消。删除全部会同时清空默认节点、场景节点选择和测速记录；保留订阅地址，后续更新订阅可重新导入节点。交互期间节点或配置被其他命令改变时，提交会拒绝旧的选择，需重新查看并确认。
+选用节点时先选节点、再选作用范围，并预览受影响的场景后确认。添加节点默认只保存，首个节点会成为默认节点；已有节点时，可另行确认同时修改默认节点。删除会先展示默认节点及场景的变化，直接回车默认取消。交互期间节点或配置被其他命令改变时，提交会拒绝旧的选择，需重新查看并确认。
+
+删除最后一个节点或选择「8. 删除全部节点」会关闭全局和开发代理。Telegram 若正在使用节点，管理器会停止它的两个入口，避免意外直连。若之前已用 `tg off` 选择直连，入口继续监听。如还有旧版 Telegram 接管，删除最后一个或全部节点也会尝试恢复原配置，可能重启旧网关。删除全部会清空默认节点、场景节点选择和测速记录。订阅地址保留，后续更新订阅可重新导入节点。
 
 节点测试为每个节点启动独立的临时 Xray 实例，通过该节点实际请求 HTTPS，检查认证、TLS 和转发是否成功。延迟只计算代理请求阶段，包含握手及目标响应时间，不包含临时核心启动时间；不测带宽。「按代理请求延迟选用」会先测试，再展示候选节点和影响范围，确认后才切换。测试过程不切换正在使用的节点或重启主服务。
 
@@ -530,7 +540,7 @@ sudo proxyscene node use '节点ID' all
 sudo proxyscene node remove '节点ID'
 ```
 
-删除全部节点并关闭所有代理场景（包括手动节点和订阅节点；保留订阅地址）。此命令直接执行，不另行确认；需要预览和确认时请使用节点菜单的「8. 删除全部节点」：
+删除全部手动和订阅节点，保留订阅地址。此操作会关闭依赖节点的代理，保留已选的 Telegram 直连入口。命令直接执行，无需确认。需要预览和确认时请使用节点菜单的「8. 删除全部节点」。
 
 ```bash
 sudo proxyscene node remove --all
@@ -682,161 +692,70 @@ sudo PROXYSCENE_DEV_TARGET_USER=alice proxyscene dev on
 sudo PROXYSCENE_DEV_TARGET_USER=alice proxyscene dev off
 ```
 
-### Telegram 服务代理
+### Telegram 固定端口
 
-命令：
+v0.14.0 起，应用只需设置一次代理地址。日常切换时，proxyscene 只调整 Xray 的转发方式，不扫描网关、不写入应用配置，也不重启 Hermes 或 OpenClaw。其他支持 HTTP 或 SOCKS5 的客户端也能使用这两个端口。
 
-```bash
-sudo proxyscene tg on
-sudo proxyscene tg off
-```
+| 命令 | 两个端口的行为 | 节点要求 |
+| --- | --- | --- |
+| `sudo proxyscene tg on` | 启用监听，连接经 Telegram 所选节点转发 | 须有可用配置，未单独指定时使用默认节点 |
+| `sudo proxyscene tg off` | 启用或保持监听，由 Xray 直接连接目标 | 无需节点 |
+| `sudo proxyscene tg stop` | 停止监听。如有旧版接管记录，先按记录安全恢复 | 无需节点 |
+| `sudo proxyscene tg toggle` 或 `sudo proxyscene tg` | 在代理和直连间切换，未监听时尝试开启代理 | 切入代理时需要节点 |
+| `sudo proxyscene tg status` | 只读查看已保存的模式、地址及旧版迁移提示 | 无需节点 |
 
-这里管理指定 gateway 的 Telegram 出站连接。它不接管 LLM、搜索、其他频道、第三方媒体 URL 下载，
-也不构成禁止所有直连的网络隔离。服务外单独启动的 Hermes CLI 不继承服务 drop-in；Hermes 的独立发送工具
-在代理初始化异常时还可能使用没有显式代理的 Bot。因此不能把本场景用于承诺“所有 Telegram 流量都不直连”。
+主菜单选 `3`，再选 `1` 代理、`2` 直连或 `3` 停止。命令行中 `tg start` 和 `tg enable` 等价于 `tg on`，`tg disable` 等价于 `tg stop`。
 
-Hermes 和 OpenClaw 使用不同的接管机制：
+新安装默认不占用这两个端口。`tg on` 和 `tg off` 都能首次启用入口，开机按已保存的选择恢复。`tg status` 显示两个入口的地址，默认是 HTTP `http://127.0.0.1:7892` 和 SOCKS5 `socks5h://127.0.0.1:7893`。若改过监听地址或端口，请同步调整应用配置。
 
-- Hermes 只消费 Telegram 专用的 `TELEGRAM_PROXY`。系统级和用户级目标都把该变量直接写进各自的
-  `90-proxyscene-telegram-proxy.conf` systemd drop-in，不使用跨服务共享的环境文件。
-  每个目标在写入前先进入 `/opt/proxyscene/telegram-proxy-journal.json` 及其备份；journal 按
-  prepared/active/restoring 阶段记录精确托管内容，服务配置协调成功后才提交或释放 ownership；active 表示
-  配置所有权已提交，不代表 Telegram 已连通。
-  程序不会注入 `HTTP_PROXY`、`ALL_PROXY` 等会改变服务全部出网的通用变量。Hermes `v0.19.0` / `v0.21.5`
-  会让匹配 Telegram API 或运行时 DoH 回退 IP 的 `NO_PROXY`/`no_proxy` 覆盖 `TELEGRAM_PROXY`；因此程序会在
-  写入前检查 unit、systemd manager 最终环境和 `ExecStart`，发现 `api.telegram.org`、`*` 或可能匹配回退地址的
-  公网 IPv4/CIDR 绕过项时拒绝接管。无法证明内容的有效 `EnvironmentFile`，以及可改变代码加载的
-  `PYTHONHOME`、`PYTHONPATH`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`LD_AUDIT` 也会失败关闭。
-  程序从有效 `ExecStart` 的可执行路径自动识别程序目录，按服务用户身份和 `HERMES_HOME` 独立确定配置目录，
-  无需填写安装路径。支持 `<Hermes配置根>/hermes-agent` 用户安装，以及官方 `/usr/local/lib/hermes-agent` 系统安装；
-  系统程序可以由普通服务用户使用，配置仍保存在该用户家目录内。每次操作都重新验证当前布局。
-  系统安装目录及其 `venv/bin` 必须存在、由 root 拥有且不可由组/其他用户写入；程序目录和配置文件不能经过符号链接。
-  系统安装的解释器解析允许 Python 文件链接及 uv 使用的目录链接，在限定跳数内逐段检查链接、所在目录和目标：
-  全部必须属于 root，目录和最终可执行文件不可由组/其他用户写入；循环、非规范目标和不安全路径仍拒绝。
-  这不会放宽程序安装目录或配置文件的符号链接限制。项目 `.env` 可以不存在，程序目录缺失则拒绝接管。
-  程序继续把 `HERMES_HOME` 和 `active_profile` 绑定到服务用户的持久身份，并检查
-  profile `.env`/`.op.env`、项目 `.env` 与 `/etc/hermes/.env`；其中声明 `TELEGRAM_PROXY`、`NO_PROXY`、
-  `no_proxy`、`TELEGRAM_FALLBACK_IPS`、`HERMES_TELEGRAM_DISABLE_FALLBACK_IPS`、`HERMES_HOME`、`HERMES_MANAGED_DIR` 或
-  `HERMES_S6_SUPERVISED_CHILD` 或上述代码加载变量时拒绝自动接管。dotenv 按 Hermes 实际支持的 UTF-8/带 BOM
-  UTF-16 解析；UTF-32、无 BOM NUL 编码、非法 UTF-8/latin1 fallback 以及可被 Hermes 修复器从同一行拆出的
-  粘连路由变量一律失败关闭。
-  用户 profile 与 `/etc/hermes/config.yaml` 的顶层标量会被 Hermes 桥接为进程环境；其中声明上述任一
-  路由变量时同样拒绝。托管配置必须是 root-owned、不可由组/其他用户写入的普通文件，且路径不能经过符号链接。
-  `config.yaml` 中启用的外部 secret source 也必须可证明不会在启动后注入这些路由变量，否则同样拒绝。
-  仅支持没有命名 profile 的单 profile gateway。Hermes `v0.21.5` 可自动 multiplex，并已不再把
-  `multiplex_profiles=false` 作为可靠关闭方式；进程级 `TELEGRAM_PROXY` 无法保证次级 profile 的代理。
-  因此启用 multiplex、使用命名 active profile 或 `profiles` 中存在命名目录/符号链接时会拒绝接管，
-  恢复期间发现这些变化也会保留 ownership 记录并报错。NO_PROXY 检查同时覆盖逗号/Unicode 空白分隔、
-  通配域名、`//host` 和 IPv4 点分掩码；dotenv 声明检查使用 Python/Node 实际空白语义。
-  受管 drop-in 固定 `HERMES_TELEGRAM_DISABLE_FALLBACK_IPS=1`，关闭代理模式下不必要的 DNS/DoH 回退地址发现；
-  此设置与代理一起记录、校验并恢复，不修改应用 YAML。若环境存在会让 Hermes 跳过 managed 配置的
-  `PYTEST_CURRENT_TEST`，也会拒绝绑定该运行配置。
-- 用户级 OpenClaw gateway 不消费 `TELEGRAM_PROXY`。程序直接托管
-  `<用户家目录>/.openclaw/openclaw.json` 的 `channels.telegram.proxy`，不为它写 env drop-in。
-  修改前会在 `/opt/proxyscene/openclaw-proxy-journal.json` 及其备份中持久化原值、原容器结构和共享目标；
-  journal 按 prepared/active/restoring 阶段记录所有权，配置写入及相关频道/服务协调成功后才提交或删除记录。
-  主 journal 和备份都在读取的同一个文件描述符上校验 root 所有权、root-only 权限与普通文件类型。
-  自动接管仅限有效 unit 明确使用目标用户 `HOME`，且每条最终 `ExecStart` 都是绝对 `node`/`nodejs` 直接调用
-  绝对 `.../openclaw/dist/{index.js,index.mjs,entry.js,entry.mjs} gateway` 的情况；允许官方生成的数字型 Node 内存参数
-  （如 `--max-old-space-size=3969`），仅接受经实际 Node 验证的等号赋值形式。shell、`env`、`chroot` 等 wrapper
-  不会被接管。任何非默认配置选择器、
-  `--profile`/`--dev`、有效 `EnvironmentFile`、默认 `.env`/`gateway.env` 中的路径选择器、配置里的
-  任意对象/数组层级的 `$include`、运行时 env 选择器、`NODE_PATH` 或动态链接器注入变量都会使程序失败关闭。
-  `NODE_OPTIONS` 仅允许同一数字内存参数白名单，`--require`、`--import`、`--eval` 等代码加载选项始终拒绝；
-  dotenv 中跨行或不能明确解析的声明也会拒绝。若任一 Telegram 账号定义了账号级 `proxy`，也会拒绝接管，
-  因为 OpenClaw 的账号合并语义会让它覆盖顶层 `channels.telegram.proxy`。canonical 配置缺失但任一
-  `~/.openclaw/clawdbot.json` 或 `~/.clawdbot/*.json` legacy 候选生效时也会拒绝；journal 不跨路径托管。
-- 系统级 OpenClaw 无法可靠映射到配置所属用户，因此只告警并跳过配置接管，需由管理员手动设置
-  `channels.telegram.proxy`。
+- **代理模式**可用 `sudo proxyscene node use '节点ID' telegram` 单独选节点。缺少节点或节点配置无效时，开启失败，不会自动切入直连。若切换前已是直连，失败并回滚后仍是直连。
+- **直连模式**通过 Xray 的 `freedom` 出站访问目标。目标可以看到主机实际出口 IP。即使全局或开发代理开启，TG 这两个入口仍直连。添加节点不会自动切换出口。
+- **停止监听**前先移除应用内的代理设置，或恢复它原先的值。停止 Xray 或卸载也要手动恢复。仍指向已停端口的客户端可能无法连接，其他进程也可能占用已释放的端口。
 
-OpenClaw 优先使用官方配置监视与 Telegram 频道重载。程序在写入前记录每个网关的配置代际和频道启动状态，
-写入后通过本地只读 `config.get` / `channels.status` 确认：代理值符合待提交记录、配置代际已装载、
-启用账号以新的启动代际就绪，并且 gateway 进程没有重启。CLI 以记录用户身份、最小环境执行，输出与时间均有上限；
-不在命令行传 token，不发送 Telegram 消息。当前已按 OpenClaw 2026.9.6 验证这一协议。
-当前自动频道确认支持本地非 TLS 网关和默认/`hybrid` 重载模式。旧版本、不支持的认证/启动方式、其他重载模式、
-远端/TLS 网关、缺少确认字段或超时会明确回退整服务重启；身份或配置冲突仍报错并保留记录。
+入口按端口转发，不限制目标为 Telegram。任何能连接该端口的进程都可使用它。默认仅绑定环回地址，HTTP 和 SOCKS5 均无认证。不要将它们直接暴露给不受信任的网络。
 
-Hermes 0.21.5 默认冷启动会丢弃 Telegram 服务端积压更新，`systemctl reload` 也会重启整个网关。
-因此，运行中的 Hermes 首次接管、代理修改或恢复需要能证明最终消息策略为字面布尔 `false`：
+#### 应用配置
+
+先选择 `tg on` 或 `tg off` 并查看 `tg status`。以下示例假设应用和 proxyscene 使用同一网络命名空间。请将需要的字段合并进应用的现有配置，保留其他字段和凭据。首次修改后，按照应用要求使配置生效，之后切换出口无需再改应用。
+
+**Hermes** 可在当前配置目录的 `config.yaml` 中设置顶层 `telegram.proxy_url`。如下所示，`telegram` 与其他顶层键对齐。
 
 ```yaml
-platforms:
-  telegram:
-    extra:
-      drop_pending_on_cold_boot: false
+telegram:
+  proxy_url: "http://127.0.0.1:7892"
 ```
 
-请将该项合并进现有 `~/.hermes/config.yaml`，保留原配置；不要用上述片段覆盖整个文件。
-程序会按上游优先级检查用户配置、managed 配置、legacy `gateway.json` 和其他 Telegram 配置段的合并结果，
-不能证明消息保留时会在首次/更新写入前拒绝；恢复中遇到策略变化则保留可重试记录和仍属于本程序的配置。
-proxyscene 不会自动改写这项业务设置。已经停止的服务只保存/恢复代理配置，不会被启动；之后人工启动时仍遵循 Hermes 自身消息策略。
+也可只在对应网关的运行环境中设置 `TELEGRAM_PROXY=http://127.0.0.1:7892`。两种方式选一种，避免多个来源冲突。参见 [Hermes Telegram 代理说明](https://hermesagent.com/docs/user-guide/messaging/telegram#proxy-support)。
 
-`proxyscene status` 分开显示“配置是否已写入并核对”“服务是否运行”“频道/代理连通性是否探测”。
-状态命令只读，不发送消息，不把历史 active 记录或 systemctl 零退出码当作 Telegram 已连通。
-重复开启、开机恢复或仅更换 Xray 上游节点，托管客户端配置未变时不会无意义地重启网关。
+**OpenClaw** 在生效的 `openclaw.json` 中设置 `channels.telegram.proxy`。已有 `channels` 或 `telegram` 时只修改其中的 `proxy` 字段。
 
-确需重启网关时，程序会读取该服务的停止/启动超时，将等待预算设为两者之和加 30 秒，至少 5 分钟、最多 15 分钟，
-预算无法确认、无限或超过 15 分钟时拒绝提交重启；等待期间每 20 秒显示进度。例如停止 5 分 30 秒、启动 30 秒的服务，最多等待 6 分 30 秒。
-这是管理命令的等待上限；超时不会取消 systemd 后台任务。若重启结果仍未确定，程序会保留运行事务并提示恢复，
-不会立刻再发起补偿重启。待服务没有待处理任务且状态稳定后，执行 `proxyscene recover`；恢复期间仍有任务时会保留配置和记录。
-
-默认监听地址：
-
-```text
-HTTP  : 127.0.0.1:7892
-SOCKS : 127.0.0.1:7893
+```json
+{
+  "channels": {
+    "telegram": {
+      "proxy": "http://127.0.0.1:7892"
+    }
+  }
+}
 ```
 
-默认目标服务（锚定规范的系统级 hermes 网关和 root 用户级 hermes 网关；OpenClaw 网关、hermes 的 profile 实例、其它用户级单元都由自动发现覆盖；目标确认不存在且尚未接管时会跳过，不生成多余 drop-in）：
+多账号配置请核对各账号的 `proxy`，避免覆盖频道设置。参见 [OpenClaw Telegram 网络排查](https://docs.openclaw.ai/channels/telegram/troubleshooting)。
 
-```text
-hermes-gateway user:root:hermes-gateway
-```
+需要 SOCKS5 时按客户端支持的格式填写。支持 `socks5h://` 的客户端可用 `socks5h://127.0.0.1:7893`，让代理解析目标域名。只接受 `socks5://` 的客户端请用 `socks5://127.0.0.1:7893`。
 
-同时，程序会按 systemd 的有效单元语义自动发现系统级和每个本地用户的用户级网关：
+若应用未使用预期出口，检查实际加载的配置、服务环境和 `NO_PROXY` 等绕过规则。只希望 Telegram 使用该入口时，避免设置影响整个进程的 `HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY`。`tg status` 只显示已保存的配置，不测试端口可达性或 Telegram 消息收发。
 
-- 按 systemd 搜索优先级选择同名单元，尊重高优先级覆盖、mask、alias、runtime/generator 单元和 drop-in；解析
-  `Environment`、`UnsetEnvironment` 与 `ExecStart=` reset 后的最终结果，而不是按文件名或文本子串猜测。
-- 可靠确认不存在或被屏蔽的未接管候选可以跳过；悬空链接、别名循环、读取错误和相关指令解析失败会中止预检，
-  不会被当作“没有网关”。无法证明无关的损坏别名也会报错，需按提示核验该 unit 后重试。
-  已接管目标从发现结果中消失，不代表可以清理其配置。明确关闭缺失或被屏蔽的目标，还须确认服务已经停止。
-- 运行时校验拒绝有效 systemd specifier、`ExecStart` 的 `$` 展开、启动前后钩子、`PAMName`、`DynamicUser`，以及会让服务看到
-  不同文件树的 `RootDirectory`/`RootImage`、bind/image/extension/tmpfs/inaccessible namespace 和 `ProtectHome` 设置。
-  Hermes 官方的 `ExecStop=-<PROJECT_ROOT>/venv/bin/python -m gateway.systemd_stop_mark` 和
-  `ExecStopPost=-<PROJECT_ROOT>/venv/bin/python -m gateway.cgroup_cleanup` 经路径、模块和参数精确绑定后允许；任意其他钩子仍拒绝。
-- OpenClaw 必须最终同时包含 `OPENCLAW_SERVICE_MARKER=openclaw` 和
-  `OPENCLAW_SERVICE_KIND=gateway`；因此 node、guard 等角色不会误命中。
-- Hermes 必须由 argv[0] 直接执行 `hermes_cli`/`hermes-agent gateway run`，或由明确的 Python 解释器直接执行
-  `-m hermes_cli[.main] gateway run`；`env`、`chroot` 或其它 wrapper 不会被误认。
-  精确的 `hermes-gateway.service` 另由默认目标锚定，不依赖名称泛匹配。
-- 系统级 user-unit 目录中的单元因无法确定作用用户，只提示并跳过；需要时用
-  `user:用户名:服务名` 显式指定。单个 unit 和合并后的有效内容都有大小上限。
+#### 旧版迁移
 
-目标服务支持两种写法：
+曾使用旧版自动接管 Hermes 或 OpenClaw 的用户，建议在独立的管理连接中操作。恢复旧配置可能触发频道重载或网关重启，请事先备份核心目录和相关应用配置，选好维护时段。
 
-- 系统级 systemd 服务：`hermes-gateway` 或使用受支持启动方式的自定义 Hermes 网关服务名。
-- 用户级 systemd 服务：`user:用户名:服务名`，例如 `user:alice:hermes-gateway-coder`。
+1. **还未升级**时，在旧版运行 `sudo proxyscene status`。若有未完成事务，先用原程序执行 `sudo proxyscene recover`。如有旧版接管，建议先用旧版 `sudo proxyscene tg off` 恢复原配置，再升级。
+2. **已经升级**时，运行 `sudo proxyscene tg status`。安装和正常开机恢复保留旧记录，不重新发现或接管网关。若提示仍有旧接管，先运行新版 `sudo proxyscene tg stop`。这一步完成前，`tg on`、`tg off` 和切换命令会拒绝继续。
+3. 确认旧接管已解除，再运行 `tg on` 或 `tg off`，按[应用配置](#应用配置)手动设置固定入口，并在应用中验证连接。新模式不使用 `PROXYSCENE_TG_SERVICES` 或 `PROXYSCENE_MANAGE_OPENCLAW_CONFIG` 选择目标。
 
-最终目标由“配置的锚定目标 + 自动发现目标”合并去重得到。设置 `PROXYSCENE_TG_SERVICES` 会替换默认锚定列表，
-但不会关闭精确自动发现。新接管的 Hermes 和 OpenClaw 目标分别记录在独立的持久化 ownership journal 中；
-`state.json` 的 `telegram_targets` 只保留用于旧版本 drop-in 的保守迁移。关闭和卸载依据已有 ownership 及严格的历史证据规划；崩溃后的 `recover` 只续跑已经固定的事务计划。
-旧系统级 Telegram 记录需同时匹配历史运行配置和确切的受管文件，才能显式 `tg off` 后重新开启；旧 EnvironmentFile 尚在时，直接 `tg on` 会保守拒绝。旧用户级记录缺少稳定身份时不会按同名用户自动迁移。
+删除最后一个或全部节点、卸载也会尝试恢复旧接管。若旧版恢复需要重启正在运行的 Hermes，程序会检查 `drop_pending_on_cold_boot`。无法确认其有效值为布尔值 `false` 时会拒绝重启，避免丢弃积压消息。
 
-可以通过 `PROXYSCENE_TG_SERVICES` 替换默认锚定目标：
-
-```bash
-sudo PROXYSCENE_TG_SERVICES='user:alice:hermes-gateway-coder' proxyscene tg on
-sudo PROXYSCENE_TG_SERVICES='user:alice:hermes-gateway-coder' proxyscene tg off
-```
-
-关闭 Telegram 服务代理时，程序只删除内容仍与 Hermes journal 匹配的 direct drop-in；对 OpenClaw 则恢复 journal 中记录的精确原值
-（包括 absent、null 或字符串）和原容器结构。运行事务预检发现受管内容与 journal 不符、身份无法确认或历史证据不足时，
-会保留现状和 ownership 并停止；不会把发现失败当作退管授权。同一用户共享的 OpenClaw 配置必须获得全部相关目标的退管授权。
-清理以 journal 和严格的旧版迁移证据为准，不要求关闭时重复开启时的 `PROXYSCENE_TG_SERVICES`。
-
-正常 `tg on` 和开机恢复会在固定计划内协调目标；active 且受管内容未变化时不重启网关。执行中的 reload/restart 失败由
-运行事务尝试补偿，未完成时保留外层恢复记录和相关 journal，后续使用 `proxyscene recover` 续跑。单独遗留的旧
-prepared/restoring journal 会阻止新事务，不能通过重新发现目标或删除记录来跳过。
+旧版清理只处理有归属证据的文件和配置。程序会核对 Hermes 的受管 drop-in，按记录恢复 OpenClaw 代理的原值，并一起处理共享该配置的网关。若身份、文件或原配置无法核实，程序会停止并保留证据。请核对备份和错误提示，勿直接删除 journal。只有存在未完成运行事务时，才用 `sudo proxyscene recover` 续跑固定恢复计划。
 
 ## 配置环境变量
 
@@ -895,22 +814,20 @@ sudo PROXYSCENE_VERSION=v1.0.0 XRAY_RELEASE_BASE=https://mirror.example/proxysce
 | `PROXYSCENE_TG_SOCKS_PORT` | `7893` | Telegram SOCKS 代理端口。 |
 | `PROXYSCENE_GLOBAL_SOCKS_PORT` | `7894` | 全局 SOCKS 代理端口。 |
 | `PROXYSCENE_DEV_TARGET_USER` | 空 | 开发代理要修改 git/npm 配置的目标用户。 |
-| `PROXYSCENE_TG_SERVICES` | `hermes-gateway user:root:hermes-gateway` | Telegram 代理的手动 systemd 目标服务列表（默认锚定系统级 hermes 网关和 root 用户级 hermes 网关，目标确认不存在且未接管时跳过）；程序还会自动发现 OpenClaw/Hermes 的系统级和用户级网关，用户级服务使用 `user:用户名:服务名`。 |
-| `PROXYSCENE_MANAGE_OPENCLAW_CONFIG` | `1` | 设为 `0` 时不接管用户级 OpenClaw 的 `channels.telegram.proxy`；Hermes 注入不受影响。 |
 | `PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION` | `0` | 默认拒绝明文 HTTP 订阅；确需导入 HTTP 订阅时设为 `1`，程序会打印风险警告。 |
 | `PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION` | `0` | 默认拒绝订阅链接解析到环回/私网/链路本地/CGNAT 等非公网地址（含重定向跳转），以防 SSRF；订阅托管在内网时设为 `1`。 |
 | `PROXYSCENE_ALLOW_PUBLIC_BIND` | `0` | 代理监听地址默认只允许环回。本地 HTTP/SOCKS 入站无认证，绑定 `0.0.0.0` 或公网 IP 会形成开放代理；确需对外监听时设为 `1`。 |
 | `PROXYSCENE_PROBE_CONCURRENCY` | `3` | 本次测速最多同时启动的临时核心数。允许填写 `1`、`2`、`3`。 |
 | `PROXYSCENE_TEST_URL` | `https://www.google.com/generate_204` | 节点测试、自动择优及 `proxyscene test` 请求的目标地址。节点测试要求 HTTPS，禁止链接凭据；可改为在你的网络环境下更可达的目标。全局代理测试保留 HTTP(S) 兼容。 |
 
-监听地址、端口、Xray 服务用户、开发目标用户、Telegram 目标、OpenClaw 接管开关和公开监听开关会在成功的运行变更中写入 `state.json`；编辑节点备注、测速结果以及更新订阅时保留原运行参数；订阅替换若改变正在使用的连接，只同步相应的节点配置。后续普通命令会先读取这些值，再应用本次显式提供且有效的环境覆盖；`boot-restore` 和卸载只使用已提交的持久化值。定位目录/二进制/unit 名称仍由 restore unit 保存，订阅安全开关和测试 URL 不持久化。
+监听地址、端口、Xray 服务用户、开发目标用户和公开监听开关会在成功的运行变更中写入 `state.json`；编辑节点备注、测速结果以及更新订阅时保留原运行参数；订阅替换若改变正在使用的连接，只同步相应的节点配置。后续普通命令会先读取这些值，再应用本次显式提供且有效的环境覆盖；`boot-restore` 和卸载只使用已提交的持久化值。定位目录/二进制/unit 名称仍由 restore unit 保存，订阅安全开关和测试 URL 不持久化。
 
 示例：
 
 ```bash
 sudo PROXYSCENE_GLOBAL_HTTP_PORT=7898 proxyscene global on
 sudo PROXYSCENE_DEV_TARGET_USER=alice proxyscene dev on
-sudo PROXYSCENE_TG_SERVICES='user:alice:hermes-gateway-coder' proxyscene tg on
+sudo PROXYSCENE_TG_HTTP_PORT=17892 PROXYSCENE_TG_SOCKS_PORT=17893 proxyscene tg on
 ```
 
 ## 数据目录
@@ -938,8 +855,8 @@ sudo PROXYSCENE_TG_SERVICES='user:alice:hermes-gateway-coder' proxyscene tg on
 | `/opt/proxyscene/installation-ownership.json` | 绑定核心目录、管理程序和两个 systemd unit locator 的安装 ownership。 |
 | `/opt/proxyscene/dev-proxy-backup.json` | 开发代理 git/npm 配置备份。 |
 | `/opt/proxyscene/global-proxy-journal.json` | 两个全局代理系统文件的原值、属主、权限及 managed 内容；另有 `.bak` 和 `.lock`。 |
-| `/opt/proxyscene/telegram-proxy-journal.json` | Hermes direct drop-in 的 root-only ownership journal；另有 `.bak` 和 `.lock`。 |
-| `/opt/proxyscene/openclaw-proxy-journal.json` | OpenClaw 配置接管的 root-only ownership journal；另有 `.bak` 和 `.lock`。 |
+| `/opt/proxyscene/telegram-proxy-journal.json` | 旧版 Hermes drop-in 的 root-only 归属记录；另有 `.bak` 和 `.lock`。 |
+| `/opt/proxyscene/openclaw-proxy-journal.json` | 旧版 OpenClaw 配置接管的 root-only 归属记录；另有 `.bak` 和 `.lock`。 |
 | `/etc/proxyscene-host-ownership.json` | 绑定当前唯一可操作主机共享代理资源的 CoreDir、二进制和 unit locator；完整卸载后删除。 |
 | `/run/proxyscene-install.lock` | 安装器和新版状态事务的最外层互斥锁。 |
 | `/run/proxyscene-install-tmp/` | root-only 固定事务根；提交或成功回滚后删除对应事务目录。回滚未完成时保留备份及目标清单。 |
@@ -947,11 +864,11 @@ sudo PROXYSCENE_TG_SERVICES='user:alice:hermes-gateway-coder' proxyscene tg on
 
 状态、代理日志、隔离文件、备份和暂存文件都可能含有凭据，请勿上传或提交。恢复时会核对路径、文件身份、权限和内容。发现外部修改或旧事务证据不足时保留现场。若 `status` 提示尚有未完成事务，优先运行 `sudo proxyscene recover`。主状态损坏或缺失且有未完成事务时，程序拒绝把备份显示为已提交状态。
 
-OpenClaw 配置修改及恢复后的大小都不得超过 8 MiB。超限时保留原文件。目标用户归属不符或带不支持的扩展 ACL 时也会停止写入。
+旧版迁移时，OpenClaw 配置在恢复前后均不得超过 8 MiB。超限时保留原文件。目标用户归属不符或带不支持的扩展 ACL 时也会停止写入。
 
 ### 升级与用户身份漂移
 
-现行 Dev backup、Hermes journal 和 OpenClaw journal 的用户记录不只保存用户名，还绑定当时的 uid、主 gid 和 home。
+Dev backup 和旧版 Hermes、OpenClaw journal 的用户记录会绑定用户名、uid、主 gid 和 home。
 如果账户被删除后以同名重建，或主 gid/home 发生变化，相关开启、关闭、恢复或卸载命令会 fail closed：保留 ownership
 记录，不读写新 home，也不 reload/restart 同名新账户的 user service。不要为了绕过报错直接删除 journal 或 `.bak`；
 这些文件是恢复原配置和证明文件归属的依据，并且可能包含代理凭据。
@@ -975,7 +892,7 @@ drop-in、OpenClaw 配置以及对应 journal/backup，保留 root-only 证据�
 | `proxyscene.service` | Xray 主服务。 |
 | `proxyscene-restore.service` | 开机恢复服务；有未完成事务时只续跑固定恢复并返回，否则按保存状态协调场景。 |
 
-没有未完成运行事务时，开机恢复会重新做只读预检并固定计划；Telegram 托管内容未变化时不重启网关。预检发现旧 journal 待恢复、目标不明或历史配置不足时会报错并保留证据。
+没有未完成运行事务时，开机恢复先做只读预检，按保存的全局、开发和 Telegram 模式配置 Xray。旧版 Telegram 接管记录保留到显式清理，开机时不重新发现网关。
 
 常用检查命令：
 
@@ -985,7 +902,7 @@ systemctl status proxyscene-restore.service
 journalctl -u proxyscene.service -e
 ```
 
-当全部场景关闭时，管理器会停止并禁用 Xray 主服务。当任意场景开启时，管理器会只为已开启场景生成对应监听端口，并启动 Xray 主服务。场景切换失败时会尽量回滚场景状态、代理环境和 Xray 服务配置。
+只要全局或开发代理开启，或者 Telegram 固定端口仍在监听，Xray 主服务就需要运行。即使只有 `tg off` 选择的直连入口也一样。关闭全局、开发代理并执行 `tg stop` 后，管理器会停止并禁用 Xray 主服务。场景切换失败时会尽量回滚场景状态、代理环境和 Xray 服务配置。
 
 Xray 主服务默认使用专用系统用户 `proxyscene` 运行，并启用 systemd 沙箱选项，包括 `NoNewPrivileges`、`PrivateTmp`、`PrivateDevices`、`ProtectSystem=strict`、`ProtectHome`、`RestrictAddressFamilies` 和最小化 capability 集。程序会把核心目录和 Xray 配置文件调整为该服务用户所属组可读，以便非 root 服务读取配置和数据文件。
 
@@ -995,7 +912,7 @@ Xray 主服务默认使用专用系统用户 `proxyscene` 运行，并启用 sys
 
 ## 卸载
 
-程序有卸载命令：
+**卸载前请先手动恢复应用配置。** 使用固定端口的客户端在 Xray 停止后将无法继续使用本机入口。应用中手动填写的地址由你维护。
 
 ```bash
 sudo proxyscene uninstall
@@ -1003,7 +920,7 @@ sudo proxyscene uninstall
 
 卸载命令会执行：
 
-1. 关闭 Telegram 服务代理、开发代理、全局代理。
+1. 停止 Telegram 固定端口，恢复仍由旧版托管的 Telegram 配置，关闭开发和全局代理。
 2. 停止并禁用 Xray 主服务。
 3. 停止并禁用开机恢复服务。
 4. 删除对应 systemd unit 文件。
@@ -1029,8 +946,7 @@ sudo rm -f /usr/local/bin/proxyscene
 sudo rm -rf /opt/proxyscene
 ```
 
-卸载会同时读取 Global、Hermes、OpenClaw ownership journal 和旧版状态迁移证据清理已接管目标；不需要重新提供开启时的
-`PROXYSCENE_TG_SERVICES`。外部固定路径可能包含已恢复的管理员原文件或无法证明归属的旧文件，不应在“彻底清理”时按路径盲删。
+卸载会依据 Global、旧版 Hermes 和 OpenClaw 的归属记录及状态迁移证据清理已接管目标。外部固定路径可能包含已恢复的管理员原文件或无法证明归属的旧文件，不应在“彻底清理”时按路径盲删。
 若卸载报告 ownership 恢复或服务重启失败，不要删除核心目录中的恢复记录；修复原因后，若存在未完成运行事务，先执行 `sudo proxyscene recover`，再重试卸载。
 所有会修改主机状态的命令还会校验固定的主机 ownership 记录，防止两个不同 CoreDir 同时对 `/etc` 和同一用户配置做嵌套接管；只有共享资源和 systemd unit 都成功清理后，卸载才会释放它。
 
@@ -1065,7 +981,7 @@ gh workflow run Release --ref main -f version="${VERSION:?请先设置待发布�
 ### 发布与验收
 
 1. **构建前**固定当前 `main` 提交，检查 GitHub Latest 与镜像 `latest.json` 的版本身份一致，并按主、次、补丁版本号依次比较，要求候选版本严格递增。读取失败或两端不一致会阻止新发布。
-2. **构建和演练**覆盖模块、格式、普通测试、竞态、静态分析、漏洞扫描及安装脚本。工作流将 amd64、arm64、386、armv7 各构建两次，逐字节比较两套产物并校验。隔离的 Debian systemd 演练覆盖首次安装、从 v0.8.0、v0.9.2、v0.11.0、v0.12.3 升级、事务故障恢复，以及 v0.7.1 缺少历史运行配置时的安全拒绝。Actions 的 `release-set` 和 `release-notes` 保留 7 天。
+2. **构建和演练**覆盖模块、格式、普通测试、竞态、静态分析、漏洞扫描及安装脚本。工作流将 amd64、arm64、386、armv7 各构建两次，逐字节比较两套产物并校验。隔离的 Debian systemd 演练覆盖首次安装、从 v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0 升级、事务故障恢复，以及 v0.7.1 缺少历史运行配置时的安全拒绝。Actions 的 `release-set` 和 `release-notes` 保留 7 天。
 3. **公开前**先在 `release-mirror` 环境中核对 SSH 主机密钥并验证专用部署身份能通过认证，此时不写入镜像。随后再次检查两端 Latest 的身份和候选版本顺序。仅 `publish` 有 `contents: write` 权限，它复核 `main` 未移动、目标 tag 和 Release 不存在，再创建草稿、上传资产和说明，最后公开并设为 Latest。
 4. **公开后**由只读 `verify` 检查稳定版、不可变状态、Latest、tag 指向的提交和公开说明。工作流比对全部 11 项资产的 GitHub SHA256 摘要，逐个下载与本次构建结果逐字节比较，并校验 `checksums.txt`。
 5. **镜像同步**仅在 `verify` 成功后启动。接收端独立从 GitHub 拉取并校验，发布固定版本目录及元数据。工作流匿名下载并验收全部 11 项资产和元数据后，接收端才原子更新 `latest.json`，随后工作流再次验收。可用 `proxyscene update --check` 复核用户默认看到的版本。
@@ -1127,21 +1043,8 @@ sudo PROXYSCENE_GLOBAL_HTTP_PORT=7898 proxyscene global on
 - 当前全局代理主要通过环境变量和 apt 配置实现，不是完整透明代理。
 - 当前节点解析覆盖常见基础链接，复杂客户端私有参数可能需要后续扩展。
 - 节点测速通过各节点实际请求 HTTPS；结果反映到指定目标的代理连通性和请求延迟，不代表带宽或对所有网站的可用性。
-- Hermes 通过 systemd 注入 `TELEGRAM_PROXY`；用户级 OpenClaw 则会修改 `openclaw.json` 的
-  `channels.telegram.proxy`，因此配置文件的键序和缩进可能规范化，但其他 JSON 值会保留。
-- Telegram 接管以“能证明实际运行时会消费所改配置”为前提。Hermes 的 Telegram `NO_PROXY` 绕过、任何有效
-  `EnvironmentFile`、无法绑定的 home/profile/project 或会覆盖路由的应用 `.env`，以及 OpenClaw 的非默认配置
-  路径/profile/dev/include/env 选择器或账号级 `proxy` 都会中止命令；需先由管理员消除冲突，程序不会猜测或只接管部分账号。
-- Hermes 的受管 drop-in 还固定 `PYTHONSAFEPATH=1`，防止 `python -m` 把 `WorkingDirectory` 中的同名模块置于
-  已绑定 venv 之前；协调后会同时核对该值、`TELEGRAM_PROXY` 和 `HERMES_TELEGRAM_DISABLE_FALLBACK_IPS=1`。unit、manager、dotenv 或 secret source 中冲突的
-  `PYTHONSAFEPATH` 会 fail closed。
-- 用户级 systemd 总线未运行或重启失败时，预检可能直接拒绝，已经开始的事务则尝试补偿；补偿未完成会保留恢复记录。
-  总线恢复后，存在未完成运行事务时先执行 `proxyscene recover`，再按需要重新执行开启/关闭命令。
-- `boot-restore` 遇到未完成运行事务时只续跑固定恢复并返回；无事务时才重新规划场景。旧 prepared/restoring journal
-  如果没有对应外层事务证据，会阻止新事务并要求核验。
-- 自动发现只接受最终有效的 OpenClaw gateway marker 或 Hermes gateway `ExecStart`。`PROXYSCENE_TG_SERVICES` 只添加
-  候选锚定目标，不能绕过启动方式、身份和配置路径校验；全局 user-unit 需显式绑定用户。发现过程会解析 canonical/alias、
-  mask、模板实例和 target-name 对应 drop-in；非标准启动布局需先调整为受支持的形式。
+- Telegram 固定端口仅处理应用发到这两个入口的连接。应用的绕过规则、额外账号、外部工具或其他频道可能使用不同的网络路径。仅凭端口模式无法判断 Telegram 是否连通。
+- 恢复旧版托管配置时，用户级 systemd 总线不可用、网关重启结果不确定或配置与记录不符都可能阻止清理。请保留记录并核对错误提示。若有未完成运行事务，先执行 `sudo proxyscene recover`，再重试 `sudo proxyscene tg stop`。
 - 开发代理会修改目标用户的 git/npm 配置；关闭时会按备份和本程序写入值进行保守恢复，并支持识别开启期间记录过的多个 managed 代理地址。为避免跨文件或 include 顺序造成不可逆覆盖，双 Git global 文件、非常规配置文件及 `include`/`includeIf` 会失败关闭。
 
 ## 开发验证
@@ -1166,9 +1069,9 @@ python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
 
 `scripts/verify-release-artifacts.sh` 读取 `DIST`、`VERSION`、`COMMIT` 和 `SOURCE_DATE_EPOCH`，可校验指定架构或默认四架构的完整 Release 产物。每个架构的 Xray 还会按固定 ELF SHA256、实际 Go 版本、精确源码提交/module sum 和完整依赖清单进行绑定，再扫描全部实际导入包；受影响的导入包会阻断构建，不设置漏洞忽略名单。移除符号后的配套核心二进制扫描报告作为保守模块告警清单保留，不能将未导入包直接视为已证明可达。每个 Release 还包含架构无关的 `xray_source_v26.11.9.tar.gz`：它保存构建脚本、固定的 Go 模块文件，以及 Xray 本身和 45 个链接依赖的源码归档、go.mod、代理元数据、模块校验值和独立 SHA256。校验器会将依赖清单与实际 Xray ELF 逐项比较。
 
-`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2、v0.11.0 或 v0.12.3 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
+`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2、v0.11.0、v0.12.3 或 v0.13.0 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
 
-CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0 和 v0.12.3 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。
+CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0、v0.12.3 和 v0.13.0 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。v0.13.0 演练还覆盖旧版 Hermes 和 OpenClaw 接管的保留、显式恢复及中断后的事务补偿。
 
 `scripts/mirror-candidate-integration-test.py` 在一次性 systemd 容器中使用官方 v0.11.0 和候选版本的完整资产，准备本地 TLS 镜像后断开容器外网，验证固定入口首次安装、运行中自更新、完整性检查、防降级及并发拒绝。它只操作本轮临时容器，结束后核对容器与镜像库存；正式发布在公开版本前执行。
 

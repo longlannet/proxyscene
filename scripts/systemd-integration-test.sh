@@ -9,8 +9,15 @@ readonly BASELINE_CONTAINER_BUNDLE="/artifacts/baseline-amd64-bundle.tar.gz"
 readonly V071_BUNDLE_SHA256="08a12e5716166c76095c54f6ea8227db8f623a719051479ceb7d6720c5c0da38"
 readonly V080_BUNDLE_SHA256="6f650d09dcb67d1f745b2e381e6358b2821253edea8b365415f9922e0bbe171a"
 readonly V092_BUNDLE_SHA256="0464e87cb15fbcfd6f967202d805f2d699952a5c12053b9392d1025d34368cdc"
-readonly V0123_BUNDLE_SHA256="6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc"
 readonly V0110_BUNDLE_SHA256="2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab94643c0bcb4389a195"
+readonly V0123_BUNDLE_SHA256="6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc"
+readonly V0130_BUNDLE_SHA256="424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2"
+readonly HERMES_USER=proxyscene-hermes-test
+readonly HERMES_HOME_DIR=/home/proxyscene-hermes-test/.hermes-layout
+readonly HERMES_PROJECT=/usr/local/lib/hermes-agent
+readonly HERMES_DROP_IN=/etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
+readonly OC_USER=proxyscene-oc-test
+readonly OC_CONFIG=/home/proxyscene-oc-test/.openclaw/openclaw.json
 
 log() {
   printf '\n==> %s\n' "$*"
@@ -28,8 +35,9 @@ upgrade_baseline_identity() {
     "$V071_BUNDLE_SHA256") printf '%s\n' 'v0.7.1 1.22.12' ;;
     "$V080_BUNDLE_SHA256") printf '%s\n' 'v0.8.0 1.26.5' ;;
     "$V092_BUNDLE_SHA256") printf '%s\n' 'v0.9.2 1.27.1' ;;
-    "$V0123_BUNDLE_SHA256") printf '%s\n' 'v0.12.3 1.27.1' ;;
     "$V0110_BUNDLE_SHA256") printf '%s\n' 'v0.11.0 1.27.1' ;;
+    "$V0123_BUNDLE_SHA256") printf '%s\n' 'v0.12.3 1.27.1' ;;
+    "$V0130_BUNDLE_SHA256") printf '%s\n' 'v0.13.0 1.27.5' ;;
     *) fail "unsupported upgrade baseline bundle SHA256: $1" ;;
   esac
 }
@@ -253,6 +261,7 @@ prefix.with_suffix(".runtime").write_text(json.dumps({
     "home": os.environ.get("HOME"),
     "hermes_home": os.environ.get("HERMES_HOME"),
     "proxy": os.environ.get("TELEGRAM_PROXY", ""),
+    "fallback_ips_disabled": os.environ.get("HERMES_TELEGRAM_DISABLE_FALLBACK_IPS", ""),
     "safe_path": sys.flags.safe_path,
     "prefix": sys.prefix,
     "base_prefix": sys.base_prefix,
@@ -317,7 +326,7 @@ assert_hermes_layout_runtime() {
     --arg config "$config_home" --arg home "${config_home%/*}" --arg proxy "$expected_proxy" \
     '.project == $project and .uid == $uid and .home == $home and .hermes_home == $config and .proxy == $proxy
      and .prefix == ($project + "/venv") and .prefix != .base_prefix
-     and (if $proxy == "" then true else .safe_path == true end)' \
+     and (if $proxy == "" then .fallback_ips_disabled == "" else .safe_path and .fallback_ips_disabled == "1" end)' \
     /run/proxyscene-integration-targets/hermes-layout.runtime >/dev/null
 }
 
@@ -330,7 +339,7 @@ assert_hermes_layout_rejected() {
     /opt/proxyscene/telegram-proxy-journal.json.bak)"
   output="$evidence_dir/hermes-layout-${label}.log"
   expect_failure "Hermes unsafe $label" "$output" \
-    env PROXYSCENE_TG_SERVICES=hermes-gateway /usr/local/bin/proxyscene tg on
+    /usr/local/bin/proxyscene tg stop
   assert_contains "$output" "$expected_reason" "Hermes unsafe $label rejection reason"
   assert_not_contains "$output" 'canary-secret-token' "Hermes rejection redacted dotenv value"
   after="$(sha256sum "$state_path" /opt/proxyscene/config.json \
@@ -339,54 +348,203 @@ assert_hermes_layout_rejected() {
   assert_eq "$before" "$after" "Hermes unsafe $label preserved state/config/journal bytes"
   assert_eq "$prior_count" "$(target_start_count hermes-layout)" \
     "Hermes unsafe $label did not restart service"
-  assert_no_path /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
+  assert_file "$HERMES_DROP_IN"
   service_is_active hermes-gateway.service || fail "Hermes unsafe $label stopped service"
-  printf 'HERMES_LAYOUT_REJECTION_OK case=%s no_state_write no_ownership no_restart\n' "$label"
+  printf 'HERMES_LAYOUT_REJECTION_OK case=%s no_state_write ownership_retained no_restart\n' "$label"
 }
 
-hermes_installation_layout_canary() {
-  local evidence_dir="$1" state_path="$2"
-  local service_user=proxyscene-hermes-test service_home=/home/proxyscene-hermes-test
-  local config_home="$service_home/.hermes-layout" user_project system_project service_uid count_before
-  local managed_drop_in=/etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  user_project="$config_home/hermes-agent"
-  system_project=/usr/local/lib/hermes-agent
-
-  log "Hermes auto-detects user and system installations with independent configuration"
-  systemctl stop -- hermes-gateway.service
-  useradd --create-home --shell /bin/bash "$service_user"
-  service_uid="$(id -u "$service_user")"
-  install -d -o "$service_user" -g "$service_user" -m 0700 "$config_home"
-  install -o "$service_user" -g "$service_user" -m 0600 /dev/stdin "$config_home/config.yaml" <<'HERMES_LAYOUT_CONFIG'
+install_telegram_clients() {
+  local oc_user="$OC_USER" oc_uid oc_group
+  log "start a system Hermes gateway and an OpenClaw gateway in a real user manager"
+  install -d -m 0777 /run/proxyscene-integration-targets
+  useradd --create-home --shell /bin/bash "$HERMES_USER"
+  install -d -o "$HERMES_USER" -g "$HERMES_USER" -m 0700 "$HERMES_HOME_DIR"
+  install -o "$HERMES_USER" -g "$HERMES_USER" -m 0600 /dev/stdin "$HERMES_HOME_DIR/config.yaml" <<'HERMES_LAYOUT_CONFIG'
 platforms:
   telegram:
     extra:
       drop_pending_on_cold_boot: false
 HERMES_LAYOUT_CONFIG
-  install_hermes_python_fixture "$user_project"
-  chown -R "$service_user:$service_user" "$user_project"
-  install_hermes_python_fixture "$system_project"
-  wire_hermes_uv_interpreter_fixture "$system_project"
-  assert_eq 0 "$(stat -c '%u' "$system_project")" "system Hermes project owned by root"
-  [[ -L "$system_project/venv/bin/python" ]] || fail "system Hermes venv fixture lacks interpreter link"
+  install_hermes_python_fixture "$HERMES_PROJECT"
+  wire_hermes_uv_interpreter_fixture "$HERMES_PROJECT"
+  write_hermes_layout_unit "$HERMES_PROJECT" "$HERMES_USER" "/home/$HERMES_USER" "$HERMES_HOME_DIR"
+  systemctl enable --now -- hermes-gateway.service
+  wait_for "non-root Hermes using a system venv" assert_hermes_layout_runtime \
+    "$HERMES_PROJECT" "$(id -u "$HERMES_USER")" "$HERMES_HOME_DIR" ''
 
-  write_hermes_layout_unit "$user_project" "$service_user" "$service_home" "$config_home"
-  systemctl start -- hermes-gateway.service
-  wait_for "user-owned Hermes editable Python source" assert_hermes_layout_runtime \
-    "$user_project" "$service_uid" "$config_home" ''
-  env PROXYSCENE_TG_SERVICES=hermes-gateway /usr/local/bin/proxyscene tg on
-  wait_for "user Hermes proxy injection" assert_hermes_layout_runtime \
-    "$user_project" "$service_uid" "$config_home" http://127.0.0.1:7892
+  useradd --create-home --shell /bin/bash "$oc_user"
+  oc_uid="$(id -u "$oc_user")"
+  oc_group="$(id -gn "$oc_user")"
+  install -d -m 0755 /opt/openclaw /opt/openclaw/dist
+  install -m 0644 /dev/stdin /opt/openclaw/dist/index.js <<'OPENCLAW_HELPER'
+'use strict';
 
-  # The journal owns only the proxy configuration. A changed service program
-  # must be re-detected during restore, without persisting the old install path.
-  write_hermes_layout_unit "$system_project" "$service_user" "$service_home" "$config_home"
-  /usr/local/bin/proxyscene tg off
-  wait_for "restore after migration to root-owned system Hermes" assert_hermes_layout_runtime \
-    "$system_project" "$service_uid" "$config_home" ''
-  assert_no_path "$managed_drop_in"
-  printf 'HERMES_LAYOUT_MIGRATION_OK user_to_system tg_off actual_python_source\n'
+if (process.argv[2] !== 'gateway') {
+  process.exit(2);
+}
+const fs = require('node:fs');
+if (process.argv[3] === 'call') {
+  fs.appendFileSync('/run/proxyscene-integration-targets/openclaw.rpc-calls', `${process.argv[4]}\n`);
+  process.stderr.write('unsupported fixture RPC\n');
+  process.exit(2);
+}
+fs.appendFileSync('/run/proxyscene-integration-targets/openclaw.starts', `${process.pid}\n`);
+setInterval(() => {}, 2147483647);
+OPENCLAW_HELPER
+  install -d -o "$oc_user" -g "$oc_group" -m 0700 \
+    "/home/$oc_user/.config" \
+    "/home/$oc_user/.config/systemd" \
+    "/home/$oc_user/.config/systemd/user" \
+    "/home/$oc_user/.openclaw"
+  install -o "$oc_user" -g "$oc_group" -m 0644 /dev/stdin \
+    "/home/$oc_user/.config/systemd/user/openclaw-gateway.service" <<OPENCLAW_UNIT
+[Unit]
+Description=proxyscene integration OpenClaw gateway
+# Lifecycle tests deliberately restart fixtures faster than normal gateways.
+StartLimitIntervalSec=0
 
+[Service]
+Type=simple
+Environment=OPENCLAW_SERVICE_MARKER=openclaw
+Environment=OPENCLAW_SERVICE_KIND=gateway
+Environment=HOME=/home/$oc_user
+ExecStart=/usr/bin/node --max-old-space-size=256 /opt/openclaw/dist/index.js gateway
+
+[Install]
+WantedBy=default.target
+OPENCLAW_UNIT
+  install -o "$oc_user" -g "$oc_group" -m 0600 /dev/stdin "$OC_CONFIG" <<'OPENCLAW_CONFIG'
+{
+  "preserved": {"value": 7},
+  "channels": {
+    "telegram": {
+      "proxy": null,
+      "preserved": true
+    }
+  }
+}
+OPENCLAW_CONFIG
+
+  loginctl enable-linger "$oc_user"
+  systemctl start -- "user-runtime-dir@${oc_uid}.service"
+  systemctl start -- "user@${oc_uid}.service"
+  wait_for "OpenClaw test user bus" test -S "/run/user/${oc_uid}/bus"
+  user_systemctl "$oc_user" "$oc_uid" daemon-reload
+  user_systemctl "$oc_user" "$oc_uid" enable --now -- openclaw-gateway.service
+  wait_for "OpenClaw fixture" user_systemctl "$oc_user" "$oc_uid" \
+    is-active --quiet -- openclaw-gateway.service
+  wait_for "OpenClaw fixture process start" target_start_count_greater_than openclaw 0
+}
+
+telegram_clients_snapshot() {
+  local path oc_uid
+  oc_uid="$(id -u "$OC_USER")"
+  service_is_active hermes-gateway.service
+  user_systemctl "$OC_USER" "$oc_uid" is-active --quiet -- openclaw-gateway.service
+  systemctl show --property=MainPID,InvocationID -- hermes-gateway.service
+  user_systemctl "$OC_USER" "$oc_uid" show --property=MainPID,InvocationID -- openclaw-gateway.service
+  for path in "$HERMES_HOME_DIR/config.yaml" "$OC_CONFIG" "$HERMES_DROP_IN" \
+    /etc/systemd/system/hermes-gateway.service /etc/openclaw-hermes-tg-proxy.env \
+    /etc/systemd/system/hermes-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf \
+    "/home/$OC_USER/.config/systemd/user/openclaw-gateway.service" \
+    "/home/$OC_USER/.config/systemd/user/openclaw-gateway.service.d/"{10-openclaw-hermes-telegram-proxy,90-proxyscene-telegram-proxy}.conf \
+    /run/proxyscene-integration-targets/{hermes-layout.starts,hermes-layout.runtime,hermes-layout.hooks,openclaw.starts,openclaw.rpc-calls} \
+    /opt/proxyscene/{telegram,openclaw}-proxy-journal.json{,.bak}; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      assert_file "$path"
+      stat -c '%n %d:%i %u:%g:%a %z' "$path"
+      sha256sum "$path"
+    else
+      printf 'absent %s\n' "$path"
+    fi
+  done
+}
+
+assert_telegram_clients_unchanged() {
+  local snapshot="$1"
+  telegram_clients_snapshot > "$snapshot.after"
+  cmp -- "$snapshot" "$snapshot.after" \
+    || fail "Telegram operation changed client files, ownership, service invocation or RPC history"
+}
+
+# This is the only tg on executed by the official v0.13.0 manager. Both
+# journals and the live application settings must survive the binary upgrade.
+enable_legacy_telegram() {
+  local old_state="$1" hermes_before openclaw_before journal_path
+  hermes_before="$(target_start_count hermes-layout)"
+  openclaw_before="$(target_start_count openclaw)"
+
+  env "PROXYSCENE_TG_SERVICES=hermes-gateway user:$OC_USER:openclaw-gateway" \
+    /usr/local/bin/proxyscene tg on
+  assert_json "$old_state" '.scene_enabled.telegram == true' "Telegram scene enabled"
+  assert_json "$old_state" '.telegram_targets | length == 0' \
+    "new Telegram ownership is not stored in legacy state"
+  assert_no_path /etc/openclaw-hermes-tg-proxy.env
+  assert_file \
+    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
+  assert_contains \
+    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf \
+    'Environment="TELEGRAM_PROXY=http://127.0.0.1:7892"' \
+    "Hermes direct Telegram proxy"
+  assert_contains \
+    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf \
+    'Environment="HERMES_TELEGRAM_DISABLE_FALLBACK_IPS=1"' \
+    "Hermes fallback IP discovery disabled"
+  assert_no_path \
+    /etc/systemd/system/hermes-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf
+  assert_no_path \
+    "/home/$OC_USER/.config/systemd/user/openclaw-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf"
+  assert_no_path \
+    "/home/$OC_USER/.config/systemd/user/openclaw-gateway.service.d/90-proxyscene-telegram-proxy.conf"
+  for journal_path in \
+    /opt/proxyscene/telegram-proxy-journal.json \
+    /opt/proxyscene/telegram-proxy-journal.json.bak; do
+    assert_file "$journal_path"
+    assert_eq 600 "$(stat -c '%a' "$journal_path")" "Telegram journal mode"
+    assert_json "$journal_path" \
+      '.targets["hermes-gateway.service"].phase == "active"' \
+      "Hermes ownership journal active"
+  done
+  assert_json "$OC_CONFIG" \
+    '.channels.telegram.proxy == "http://127.0.0.1:7892" and .preserved.value == 7 and .channels.telegram.preserved == true' \
+    "OpenClaw proxy applied without collateral changes"
+  assert_file /opt/proxyscene/openclaw-proxy-journal.json
+  assert_eq 600 "$(stat -c '%a' /opt/proxyscene/openclaw-proxy-journal.json)" \
+    "OpenClaw journal mode"
+  jq -e --arg user "$OC_USER" '.users[$user].phase == "active"' \
+    /opt/proxyscene/openclaw-proxy-journal.json >/dev/null \
+    || fail "OpenClaw journal was not committed active"
+  wait_for "baseline Hermes restart" target_start_count_greater_than hermes-layout "$hermes_before"
+  wait_for "baseline OpenClaw restart" target_start_count_greater_than openclaw "$openclaw_before"
+  wait_for "baseline Hermes proxy and fallback guard" assert_hermes_layout_runtime \
+    "$HERMES_PROJECT" "$(id -u "$HERMES_USER")" "$HERMES_HOME_DIR" http://127.0.0.1:7892
+  assert_contains /run/proxyscene-integration-targets/openclaw.rpc-calls 'config.get' "baseline OpenClaw RPC"
+  assert_eq "$((openclaw_before + 1))" "$(target_start_count openclaw)" "baseline OpenClaw restart count"
+}
+
+verify_legacy_telegram_release() {
+  local test_root="$1" old_state="$2" fault_bin="$3" trusted_fault_bin=/usr/local/sbin/systemctl
+  local evidence_dir="$test_root" state_path="$old_state" system_project="$HERMES_PROJECT"
+  local service_user="$HERMES_USER" config_home="$HERMES_HOME_DIR" hermes_before failure_output mode
+
+  log "upgraded v0.13.0 clients require an explicit tg stop"
+  systemctl start -- proxyscene-restore.service
+  /usr/local/bin/proxyscene tg status > "$test_root/legacy-status.log"
+  assert_contains "$test_root/legacy-status.log" 'tg stop' "legacy migration shown in tg status"
+  for mode in on off; do
+    expect_failure "legacy clients block tg $mode" "$test_root/legacy-$mode.log" \
+      /usr/local/bin/proxyscene tg "$mode"
+    assert_contains "$test_root/legacy-$mode.log" 'tg stop' "legacy client release guidance"
+  done
+  assert_telegram_clients_unchanged "$test_root/legacy-clients"
+  assert_json "$old_state" '.scene_enabled.telegram == true' "legacy proxy still running"
+  wait_for "legacy Telegram HTTP listener" port_is_listening 7892
+  wait_for "legacy Telegram SOCKS listener" port_is_listening 7893
+
+  # Refuse to restart a live, previously managed service with unsafe settings.
+  mv -- "$config_home/config.yaml" "$test_root/hermes-config.yaml"
+  assert_hermes_layout_rejected queue-policy "$evidence_dir" "$state_path" drop_pending_on_cold_boot
+  mv -- "$test_root/hermes-config.yaml" "$config_home/config.yaml"
   install -m 0600 /dev/stdin "$system_project/.env" <<'HERMES_UNSAFE_ENV'
 TELEGRAM_PROXY=http://canary-secret-token.invalid:9999
 HERMES_UNSAFE_ENV
@@ -417,42 +575,109 @@ HERMES_UNSAFE_ENV
     "$system_project/venv/bin/python"
   chown -h root:root "$system_project/.hermes-runtime/python/cpython-current-linux-x86_64-gnu"
 
-  env PROXYSCENE_TG_SERVICES=hermes-gateway /usr/local/bin/proxyscene tg on
-  wait_for "non-root service uses trusted root-owned Hermes and safe Python import" \
-    assert_hermes_layout_runtime "$system_project" "$service_uid" "$config_home" http://127.0.0.1:7892
-  printf 'HERMES_UV_INTERPRETER_OK trusted_directory_alias actual_python_venv systemd_nonroot\n'
-  count_before="$(target_start_count hermes-layout)"
-  /usr/local/bin/proxyscene tg on
-  assert_eq "$count_before" "$(target_start_count hermes-layout)" \
-    "unchanged system installation did not restart Hermes"
+  hermes_before="$(target_start_count hermes-layout)"
+  rm -f /run/proxyscene-telegram-reload-crash
+  failure_output="$test_root/telegram-reload-crash.log"
+  # User systemd commands run as their persisted UID; the shared helper must
+  # be traversable by that UID instead of living below the root-only fixture.
+  assert_no_path "$trusted_fault_bin"
+  install -m 0755 "$fault_bin" "$trusted_fault_bin"
+  expect_failure "Telegram cleanup crash after unlink" "$failure_output" \
+    env \
+      PROXYSCENE_FAULT_MODE=kill-daemon-reload \
+      PROXYSCENE_FAULT_MARKER=/run/proxyscene-telegram-reload-crash \
+      /usr/local/bin/proxyscene tg stop
+  rm -f -- "$trusted_fault_bin"
+  if [[ ! -f /run/proxyscene-telegram-reload-crash ]]; then
+    cat -- "$failure_output" >&2
+    fail "Telegram cleanup did not reach the crash injection point"
+  fi
+  assert_json "$old_state" '.scene_enabled.telegram == true' \
+    "crashed Telegram cleanup left durable enabled state"
+  assert_no_path /etc/openclaw-hermes-tg-proxy.env
+  assert_no_path \
+    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
+  assert_json /opt/proxyscene/telegram-proxy-journal.json \
+    '.targets["hermes-gateway.service"].phase == "restoring"' \
+    "crashed Hermes cleanup retained restoring ownership"
+  assert_json "$OC_CONFIG" \
+    '.channels.telegram.proxy == "http://127.0.0.1:7892"' \
+    "OpenClaw ownership survived earlier Hermes cleanup crash"
 
-  write_hermes_layout_unit "$user_project" "$service_user" "$service_home" "$config_home"
-  # Program relocation can be validated anew; disappearance of owned proxy
-  # bytes is an administrator conflict and must not be silently reclaimed.
-  cp -p -- "$managed_drop_in" "$evidence_dir/hermes-layout-owned-drop-in"
-  rm -- "$managed_drop_in"
-  systemctl daemon-reload
-  expect_failure "boot reconciliation with missing owned Hermes drop-in" \
-    "$evidence_dir/hermes-layout-missing-owned.log" /usr/local/bin/proxyscene boot-restore
-  assert_no_path "$managed_drop_in"
+  assert_file /opt/proxyscene/runtime-transition.json
+  expect_failure "Telegram mutation while recovery is pending" "$test_root/telegram-pending.log" \
+    /usr/local/bin/proxyscene tg stop
+  /usr/local/bin/proxyscene recover
   assert_no_path /opt/proxyscene/runtime-transition.json
-  cp -p -- "$evidence_dir/hermes-layout-owned-drop-in" "$managed_drop_in"
-  systemctl daemon-reload
-  # The operator changed the gateway program. Start that program explicitly,
-  # as a normal boot would, before asking proxyscene to reconcile its proxy.
-  systemctl restart -- hermes-gateway.service
-  systemctl start -- proxyscene-restore.service
-  wait_for "boot reconciliation after return to user Hermes" assert_hermes_layout_runtime \
-    "$user_project" "$service_uid" "$config_home" http://127.0.0.1:7892
-  assert_file "$managed_drop_in"
-  /usr/local/bin/proxyscene tg off
-  wait_for "migrated user Hermes restored without proxy" assert_hermes_layout_runtime \
-    "$user_project" "$service_uid" "$config_home" ''
-  assert_no_path "$managed_drop_in"
-  assert_json /opt/proxyscene/telegram-proxy-journal.json '.targets | length == 0' \
-    "migration cleanup cleared ownership"
-  assert_json "$state_path" '.scene_enabled.telegram == false' "layout canary disabled Telegram"
-  printf 'HERMES_LAYOUT_MIGRATION_OK system_to_user boot_restore tg_off actual_python_source\n'
+  assert_json "$old_state" '.scene_enabled.telegram == true' "Telegram recovery compensated to enabled scene"
+  assert_file /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
+  wait_for "Hermes compensation restart" target_start_count_greater_than hermes-layout "$hermes_before"
+  hermes_before="$(target_start_count hermes-layout)"
+  /usr/local/bin/proxyscene tg stop
+  assert_json "$old_state" '.scene_enabled.telegram == false' "Telegram retry disabled scene"
+  assert_json "$old_state" '.telegram_targets | length == 0' \
+    "Telegram retry retained an empty legacy target list"
+  assert_no_path /etc/openclaw-hermes-tg-proxy.env
+  assert_no_path \
+    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
+  assert_json /opt/proxyscene/telegram-proxy-journal.json \
+    '.targets | length == 0' "Telegram retry cleared Hermes ownership"
+  assert_json /opt/proxyscene/telegram-proxy-journal.json.bak \
+    '.targets | length == 0' "Telegram retry cleared Hermes backup ownership"
+  assert_json "$OC_CONFIG" \
+    '(.channels.telegram | has("proxy")) and .channels.telegram.proxy == null and .preserved.value == 7 and .channels.telegram.preserved == true' \
+    "OpenClaw null proxy restored"
+  jq -e --arg user "$OC_USER" '.users | has($user) | not' \
+    /opt/proxyscene/openclaw-proxy-journal.json >/dev/null \
+    || fail "OpenClaw journal ownership remained after successful restore"
+  wait_for "Hermes reconciliation restart after missing drop-in" \
+    target_start_count_greater_than hermes-layout "$hermes_before"
+  assert_json /opt/proxyscene/config.json \
+    '[.inbounds[] | select(.tag == "telegram-http" or .tag == "telegram-socks")] | length == 0' \
+    "Telegram inbounds removed"
+  wait_for "removed Telegram HTTP listener" port_is_not_listening 7892
+  wait_for "removed Telegram SOCKS listener" port_is_not_listening 7893
+
+  wait_for "released system Hermes" assert_hermes_layout_runtime \
+    "$HERMES_PROJECT" "$(id -u "$HERMES_USER")" "$HERMES_HOME_DIR" ''
+  printf 'LEGACY_TELEGRAM_RELEASE_VERIFIED baseline=v0.13.0 explicit_stop=1 crash_recovered=1 clients_restored=1\n'
+}
+
+verify_legacy_telegram_files() {
+  local test_root="$1" old_state="$2" legacy_drop_in legacy_env legacy_state_tmp hermes_before
+  log "legacy Telegram files require exact Store ownership evidence"
+  legacy_drop_in=/etc/systemd/system/hermes-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf
+  legacy_env=/etc/openclaw-hermes-tg-proxy.env
+  install -d -m 0755 "$(dirname "$legacy_drop_in")"
+  install -m 0644 /dev/stdin "$legacy_drop_in" <<'LEGACY_DROP_IN'
+[Service]
+EnvironmentFile=-/etc/openclaw-hermes-tg-proxy.env
+LEGACY_DROP_IN
+  install -m 0600 /dev/stdin "$legacy_env" <<'LEGACY_ENV'
+# 由 proxyscene 管理
+TELEGRAM_PROXY=http://127.0.0.1:7892
+LEGACY_ENV
+
+  /usr/local/bin/proxyscene tg stop
+  assert_file "$legacy_drop_in"
+  assert_file "$legacy_env"
+  assert_json "$old_state" '.telegram_targets | length == 0' \
+    "legacy Telegram files retained without ownership evidence"
+
+  legacy_state_tmp="$test_root/state-with-legacy-target.json"
+  jq '.telegram_targets = ["hermes-gateway.service"]' "$old_state" > "$legacy_state_tmp"
+  install -o root -g root -m 0600 "$legacy_state_tmp" "$old_state"
+  hermes_before="$(target_start_count hermes-layout)"
+  /usr/local/bin/proxyscene tg stop
+  wait_for "legacy release restarted Hermes" target_start_count_greater_than hermes-layout "$hermes_before"
+  wait_for "legacy release cleared the proxy" assert_hermes_layout_runtime \
+    "$HERMES_PROJECT" "$(id -u "$HERMES_USER")" "$HERMES_HOME_DIR" ''
+  assert_no_path "$legacy_drop_in"
+  assert_contains "$legacy_env" 'TELEGRAM_PROXY=http://127.0.0.1:7892' \
+    "shared legacy Telegram env retained after exact migration"
+  assert_json "$old_state" '.telegram_targets | length == 0' \
+    "exact legacy Telegram ownership evidence cleared"
+  rm -f -- "$legacy_env"
 }
 
 assert_core_process_loaded() {
@@ -724,12 +949,128 @@ subscription_replacement_canary() {
   printf 'SUBSCRIPTION_SELECTED_REPLACEMENT_VERIFIED real_systemd=1 replaced=1 bindings_migrated=1 settings_preserved=1 unrelated_unchanged=1 identical_no_restart=1\n'
 }
 
-# Reuse the running Hermes/OpenClaw fixtures after their individual lifecycle
-# checks. All paths and service mutations remain inside the disposable container.
+assert_telegram_stopped() {
+  local state="$1"
+  assert_json "$state" \
+    '(.telegram_listener // false) == false and (.scene_enabled.telegram // false) == false' \
+    "Telegram is stopped"
+  if [[ -e /opt/proxyscene/config.json ]]; then
+    assert_json /opt/proxyscene/config.json \
+      'all(.inbounds[]; .tag != "telegram-http" and .tag != "telegram-socks") and
+       all(.outbounds[]; .tag != "proxy-telegram" and .tag != "direct-telegram")' \
+      "no Telegram routing after stop"
+  fi
+  wait_for "closed Telegram HTTP listener" port_is_not_listening 7892
+  wait_for "closed Telegram SOCKS listener" port_is_not_listening 7893
+}
+
+assert_telegram_route() {
+  local test_root="$1" state="$2" address="$3" tag=proxy-telegram proxy body
+  if [[ "$address" == direct ]]; then
+    tag=direct-telegram
+    assert_json "$state" '.telegram_listener == true and .scene_enabled.telegram == false' \
+      "explicit Telegram direct mode"
+  else
+    assert_json "$state" '.telegram_listener == true and .scene_enabled.telegram == true' \
+      "explicit Telegram proxy mode"
+  fi
+  assert_core_process_loaded "Telegram $address"
+  assert_core_loaded_receipt
+  jq -e --arg tag "$tag" --arg address "$address" '
+    any(.inbounds[]; .tag == "telegram-http" and .listen == "127.0.0.1" and .port == 7892 and .protocol == "http") and
+    any(.inbounds[]; .tag == "telegram-socks" and .listen == "127.0.0.1" and .port == 7893 and .protocol == "socks") and
+    any(.routing.rules[]; .inboundTag == ["telegram-http", "telegram-socks"] and .outboundTag == $tag) and
+    ([.outbounds[] | select(.tag == "proxy-telegram" or .tag == "direct-telegram")] |
+      length == 1 and .[0].tag == $tag and
+      (if $address == "direct" then .[0].protocol == "freedom"
+       else .[0].protocol == "vless" and .[0].settings.address == $address end))
+  ' /opt/proxyscene/config.json >/dev/null || fail "wrong Telegram route for $address"
+  wait_for "Telegram HTTP listener" port_is_listening 7892
+  wait_for "Telegram SOCKS listener" port_is_listening 7893
+  if [[ "$address" == direct ]]; then
+    for proxy in http://127.0.0.1:7892 socks5h://127.0.0.1:7893; do
+      body="$(curl -q --fail --silent --show-error --max-time 5 --noproxy '' \
+        --proxy "$proxy" http://127.0.0.1:17896/direct.txt)"
+      assert_eq telegram-direct "$body" "loopback response via $proxy"
+    done
+  fi
+  assert_telegram_clients_unchanged "$test_root/fixed-clients"
+}
+
+restore_telegram_core() {
+  systemctl stop -- proxyscene.service
+  wait_for "stopped Telegram HTTP listener before boot" port_is_not_listening 7892
+  wait_for "stopped Telegram SOCKS listener before boot" port_is_not_listening 7893
+  systemctl start -- proxyscene-restore.service
+}
+
+telegram_listener_canary() {
+  local test_root="$1" state="$2" second_id
+  log "Telegram switches routing on fixed endpoints without changing either client"
+  install -d -m 0700 "$test_root/telegram-http"
+  printf 'telegram-direct\n' > "$test_root/telegram-http/direct.txt"
+  systemd-run --unit=proxyscene-telegram-http.service --property=Type=exec \
+    /usr/bin/python3 -m http.server --bind 127.0.0.1 --directory "$test_root/telegram-http" 17896
+  wait_for "local Telegram direct-mode fixture" port_is_listening 17896
+
+  assert_telegram_stopped "$state"
+  /usr/local/bin/proxyscene tg on
+  assert_telegram_route "$test_root" "$state" 198.51.100.10
+  second_id="$(jq -er '.nodes[] | select(.raw_url | contains("@198.51.100.13:443")) | .id' "$state")"
+  /usr/local/bin/proxyscene node use "$second_id" telegram
+  assert_telegram_route "$test_root" "$state" 198.51.100.13
+  restore_telegram_core
+  assert_telegram_route "$test_root" "$state" 198.51.100.13
+  /usr/local/bin/proxyscene tg off
+  assert_telegram_route "$test_root" "$state" direct
+  env PROXYSCENE_TG_HTTP_PORT=27892 PROXYSCENE_TG_SOCKS_PORT=27893 \
+    /usr/local/bin/proxyscene tg status > "$test_root/tg-direct-status.log"
+  assert_contains "$test_root/tg-direct-status.log" '直连' "direct mode shown in tg status"
+  assert_contains "$test_root/tg-direct-status.log" 'http://127.0.0.1:7892' "saved Telegram HTTP endpoint"
+  assert_contains "$test_root/tg-direct-status.log" 'socks5h://127.0.0.1:7893' "saved Telegram SOCKS endpoint"
+  assert_eq "$second_id" "$(jq -r '.scene_nodes.telegram' "$state")" "direct mode retained selected Telegram node"
+  /usr/local/bin/proxyscene tg stop
+  assert_telegram_stopped "$state"
+  assert_telegram_clients_unchanged "$test_root/fixed-clients"
+  /usr/local/bin/proxyscene tg on
+  assert_telegram_route "$test_root" "$state" 198.51.100.13
+  assert_json /opt/proxyscene/config.json \
+    'any(.outbounds[]; .tag == "proxy-global" and .settings.address == "198.51.100.10") and
+     any(.outbounds[]; .tag == "proxy-dev" and .settings.address == "198.51.100.10")' \
+    "Telegram node switch did not move global or development traffic"
+  printf 'TELEGRAM_LISTENER_VERIFIED real_systemd=1 node_switched=1 boot_restored=1 clients_unchanged=1\n'
+}
+
+telegram_without_nodes_canary() {
+  local test_root="$1" state="$2" node_url="$3" before
+  log "explicit direct mode works with no nodes and survives boot and node removal"
+  assert_telegram_stopped "$state"
+  /usr/local/bin/proxyscene tg off
+  assert_telegram_route "$test_root" "$state" direct
+  before="$(sha256_file "$state")"
+  expect_failure "Telegram proxy without nodes" "$test_root/tg-on-empty.log" /usr/local/bin/proxyscene tg on
+  assert_eq "$before" "$(sha256_file "$state")" "failed tg on retained direct mode"
+  assert_telegram_route "$test_root" "$state" direct
+  restore_telegram_core
+  assert_telegram_route "$test_root" "$state" direct
+  printf '%s\n' "$node_url" | /usr/local/bin/proxyscene node add --stdin
+  /usr/local/bin/proxyscene node remove --all
+  assert_json "$state" '.nodes | length == 0' "all nodes removed while direct"
+  assert_telegram_route "$test_root" "$state" direct
+  /usr/local/bin/proxyscene tg stop
+  assert_telegram_stopped "$state"
+  wait_for "idle core after tg stop" service_is_inactive proxyscene.service
+  assert_no_path /opt/proxyscene/config.json
+  systemctl start -- proxyscene-restore.service
+  assert_telegram_stopped "$state"
+  assert_telegram_clients_unchanged "$test_root/fixed-clients"
+  systemctl stop -- proxyscene-telegram-http.service
+  printf 'TELEGRAM_DIRECT_VERIFIED no_nodes=1 http=1 socks=1 boot_restored=1 stopped=1 clients_unchanged=1\n'
+}
+
 remove_all_nodes_canary() {
-  local test_root="$1" state="$2" original_url="$3" oc_user="$4" oc_uid="$5"
-  local openclaw_config="$6" original_profile="$7" original_apt="$8"
-  local snapshot second_url generation global_port global_socks_port restored_id port hermes_before
+  local test_root="$1" state="$2" original_url="$3" original_profile="$4" original_apt="$5"
+  local snapshot second_url generation global_port global_socks_port restored_id port
   snapshot="$test_root/remove-all-nodes"
   install -d -m 0700 "$snapshot"
   assert_json "$state" \
@@ -746,17 +1087,13 @@ remove_all_nodes_canary() {
   log "delete all nodes in one transaction while all three scenes are active"
   printf '%s\n' "$second_url" | /usr/local/bin/proxyscene node add --stdin
   env PROXYSCENE_DEV_TARGET_USER=root /usr/local/bin/proxyscene dev on
-  env "PROXYSCENE_TG_SERVICES=hermes-gateway user:${oc_user}:openclaw-gateway" \
-    /usr/local/bin/proxyscene tg on
+  telegram_listener_canary "$test_root" "$state"
   assert_json "$state" \
     '(.nodes | length == 2) and .scene_enabled.global == true and .scene_enabled.dev == true and .scene_enabled.telegram == true' \
     "bulk deletion has two nodes and every scene enabled"
   assert_core_process_loaded "bulk-delete active core"
   wait_for "bulk-delete development listener" port_is_listening 7891
   wait_for "bulk-delete Telegram listener" port_is_listening 7892
-  wait_for "bulk-delete Hermes proxy settings" grep -Fxq 1 \
-    /run/proxyscene-integration-targets/hermes.fallback-ips-disabled
-  hermes_before="$(target_start_count hermes)"
   generation="$(jq -r .generation "$state")"
 
   /usr/local/bin/proxyscene node remove --all
@@ -799,26 +1136,10 @@ remove_all_nodes_canary() {
     "bulk deletion restored npm proxy"
   assert_npm_proxy_eq http://original-npm-https.invalid:8022 "$(npm config get https-proxy | tail -n1)" \
     "bulk deletion restored npm HTTPS proxy"
-  assert_no_path /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  assert_json /opt/proxyscene/telegram-proxy-journal.json '.targets | length == 0' \
-    "bulk deletion released Hermes ownership"
-  assert_json /opt/proxyscene/telegram-proxy-journal.json.bak '.targets | length == 0' \
-    "bulk deletion released Hermes backup ownership"
-  assert_json "$openclaw_config" \
-    '(.channels.telegram | has("proxy")) and .channels.telegram.proxy == null and .preserved.value == 7 and .channels.telegram.preserved == true' \
-    "bulk deletion restored OpenClaw settings"
-  jq -e --arg user "$oc_user" '.users | has($user) | not' \
-    /opt/proxyscene/openclaw-proxy-journal.json >/dev/null \
-    || fail "bulk deletion retained OpenClaw ownership"
-  service_is_active hermes-gateway.service || fail "bulk deletion stopped Hermes"
-  user_systemctl "$oc_user" "$oc_uid" is-active --quiet -- openclaw-gateway.service \
-    || fail "bulk deletion stopped OpenClaw"
-  wait_for "bulk-delete Hermes restart" target_start_count_greater_than hermes "$hermes_before"
-  wait_for "bulk-delete Hermes proxy cleanup" grep -Fxq '' \
-    /run/proxyscene-integration-targets/hermes.fallback-ips-disabled
+  assert_telegram_clients_unchanged "$test_root/fixed-clients"
+  telegram_without_nodes_canary "$test_root" "$state" "$original_url"
 
-  # Restore the existing fixture through public commands for the later layout
-  # and uninstall canaries; reimport does not silently enable any proxy scene.
+  # Reimport through public commands for the uninstall canary.
   printf '%s\n' "$original_url" | /usr/local/bin/proxyscene node add --stdin
   restored_id="$(jq -r '.nodes[0].id' "$state")"
   /usr/local/bin/proxyscene node use "$restored_id" all
@@ -846,9 +1167,8 @@ inside_container() {
   local old_manager_sha old_state old_version custom_port node_url upgraded_global_port
   local baseline_identity baseline_version baseline_go_version
   local upgrade_pid upgrade_invocation upgrade_executable legacy_snapshot path snapshot_name
-  local oc_user oc_uid oc_group openclaw_config hermes_before openclaw_before count_after telegram_before
   local failure_output global_profile_original global_profile_concurrent global_apt_original
-  local legacy_drop_in legacy_env legacy_state_tmp subscription_url
+  local subscription_url journal_path
   local -a fault_env
 
   [[ "${PROXYSCENE_CONTAINER_TEST:-0}" == "1" ]] \
@@ -864,7 +1184,7 @@ inside_container() {
     *) fail "amd64 integration bundle requires an amd64 container" ;;
   esac
 
-  for command_name in systemctl jq tar sha256sum git npm node ss runuser flock; do
+  for command_name in systemctl jq tar sha256sum curl git npm node ss runuser flock; do
     require_command "$command_name"
   done
   assert_file "$current_archive"
@@ -1058,6 +1378,7 @@ FAULT_SYSTEMCTL
   wait_for "idle fault-injection Xray service" service_is_inactive \
     proxyscene-init-fault.service
   assert_no_path "$fault_core/config.json"
+  assert_telegram_stopped "$fault_state"
   env "${fault_env[@]}" "$fault_manager" uninstall
   assert_no_path /etc/systemd/system/proxyscene-init-fault.service
   assert_no_path /etc/systemd/system/proxyscene-init-fault-restore.service
@@ -1067,7 +1388,7 @@ FAULT_SYSTEMCTL
     cd "$old_dir"
     case "$baseline_version" in
       v0.7.1) ./install.sh --offline "$node_url" ;;
-      v0.8.0|v0.9.2|v0.11.0|v0.12.3)
+      v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0)
         ./install.sh --offline
         printf '%s\n' "$node_url" | /usr/local/bin/proxyscene node add --stdin
         ;;
@@ -1094,14 +1415,14 @@ FAULT_SYSTEMCTL
       assert_json "$old_state" '.runtime_config == null' "v0.7.1 has no persisted runtime configuration"
       upgraded_global_port="$custom_port"
       ;;
-    v0.8.0|v0.9.2|v0.11.0|v0.12.3)
+    v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0)
       assert_json "$old_state" ".runtime_config.global_http_port == $custom_port" \
         "$baseline_version custom global port persisted before upgrade"
       upgraded_global_port="$custom_port"
       ;;
   esac
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 ]]; then
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 ]]; then
     log "save a subscription through the official $baseline_version manager before upgrade"
     install -d -m 0700 "$test_root/subscription-fixture"
     printf '%s\n' "$node_url" > "$test_root/subscription-fixture/nodes.txt"
@@ -1113,6 +1434,11 @@ FAULT_SYSTEMCTL
       PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 /usr/local/bin/proxyscene node import --stdin
     assert_json "$old_state" '.nodes | length == 1' "baseline subscription deduplicates the existing node"
     assert_json "$old_state" '.subscriptions == ["http://127.0.0.1:17897/nodes.txt"]' "baseline saved subscription"
+    if [[ "$baseline_version" == v0.13.0 ]]; then
+      install_telegram_clients
+      enable_legacy_telegram "$old_state"
+      telegram_clients_snapshot > "$test_root/legacy-clients"
+    fi
     jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
       "$old_state" > "$test_root/subscription-before-upgrade.json"
   fi
@@ -1235,11 +1561,14 @@ FAULT_SYSTEMCTL
     ".inbounds[] | select(.tag == \"global-http\" and .port == $upgraded_global_port)" \
     "upgraded global inbound"
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 ]]; then
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 ]]; then
     jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
       "$old_state" > "$test_root/subscription-after-upgrade.json"
     cmp -- "$test_root/subscription-before-upgrade.json" "$test_root/subscription-after-upgrade.json" \
       || fail "$baseline_version upgrade changed saved nodes, subscriptions or active runtime settings"
+    if [[ "$baseline_version" == v0.13.0 ]]; then
+      verify_legacy_telegram_release "$test_root" "$old_state" "$fault_bin"
+    fi
     subscription_and_probe_canary "$test_root" "$old_state"
     systemctl stop -- proxyscene-subscription-fixture.service
     wait_for "stopped subscription fixture" port_is_not_listening 17897
@@ -1392,329 +1721,21 @@ SECOND_GLOBAL_CONFIG
     "development inbound removed"
   wait_for "removed development HTTP listener" port_is_not_listening 7891
 
-  log "generic Hermes and OpenClaw lifecycle with crash-safe Telegram cleanup"
-  install -d -m 0777 /run/proxyscene-integration-targets
-  install -d -m 0755 \
-    /root/.hermes-integration \
-    /root/.hermes-integration/hermes-agent \
-    /root/.hermes-integration/hermes-agent/venv \
-    /root/.hermes-integration/hermes-agent/venv/bin
-  install -m 0755 /dev/stdin \
-    /root/.hermes-integration/hermes-agent/venv/bin/python <<'HERMES_HELPER'
-#!/usr/bin/env bash
-set -euo pipefail
-case "$*" in
-  '-m gateway.systemd_stop_mark'|'-m gateway.cgroup_cleanup')
-    printf '%s\n' "$2" >> /run/proxyscene-integration-targets/hermes.hooks
-    exit 0
-    ;;
-  '-m hermes_cli.main gateway run') ;;
-  *) exit 2 ;;
-esac
-printf '%s\n' "$$" >> /run/proxyscene-integration-targets/hermes.starts
-printf '%s\n' "${HERMES_TELEGRAM_DISABLE_FALLBACK_IPS-}" \
-  > /run/proxyscene-integration-targets/hermes.fallback-ips-disabled
-exec /usr/bin/sleep infinity
-HERMES_HELPER
-  install -m 0644 /dev/stdin /etc/systemd/system/hermes-gateway.service <<'HERMES_UNIT'
-[Unit]
-Description=proxyscene integration Hermes gateway
-# Lifecycle tests deliberately restart fixtures faster than normal gateways.
-StartLimitIntervalSec=0
-
-[Service]
-Type=simple
-User=root
-Environment=HOME=/root
-Environment=HERMES_HOME=/root/.hermes-integration
-ExecStart=/root/.hermes-integration/hermes-agent/venv/bin/python -m hermes_cli.main gateway run
-ExecStop=-/root/.hermes-integration/hermes-agent/venv/bin/python -m gateway.systemd_stop_mark
-ExecStopPost=-/root/.hermes-integration/hermes-agent/venv/bin/python -m gateway.cgroup_cleanup
-
-[Install]
-WantedBy=multi-user.target
-HERMES_UNIT
-
-  systemctl daemon-reload
-  systemctl enable --now -- hermes-gateway.service
-  wait_for "Hermes fixture" service_is_active hermes-gateway.service
-  wait_for "Hermes fixture process start" target_start_count_greater_than hermes 0
-  log "running Hermes default queue policy refuses ownership before any restart"
-  hermes_before="$(target_start_count hermes)"
-  telegram_before="$(jq -c '(.scene_enabled.telegram // false)' "$old_state")"
-  failure_output="$test_root/hermes-queue-policy.log"
-  expect_failure "Hermes default drop-pending queue policy" "$failure_output" \
-    env PROXYSCENE_TG_SERVICES=hermes-gateway /usr/local/bin/proxyscene tg on
-  assert_contains "$failure_output" 'drop_pending_on_cold_boot' "Hermes queue-policy rejection reason"
-  assert_no_path /root/.hermes-integration/config.yaml
-  assert_no_path /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  for journal_path in \
-    /opt/proxyscene/telegram-proxy-journal.json \
-    /opt/proxyscene/telegram-proxy-journal.json.bak; do
-    if [[ -e "$journal_path" ]]; then
-      assert_json "$journal_path" '(.targets // {}) | has("hermes-gateway.service") | not' \
-        "queue-policy rejection did not claim Hermes ownership"
-    fi
-  done
-  assert_eq "$telegram_before" "$(jq -c '(.scene_enabled.telegram // false)' "$old_state")" \
-    "queue-policy rejection preserved the prior Telegram scene state"
-  assert_eq "$hermes_before" "$(target_start_count hermes)" "queue-policy rejection did not restart Hermes"
-  service_is_active hermes-gateway.service || fail "queue-policy rejection stopped Hermes"
-  printf 'HERMES_QUEUE_GUARD_OK no_config_write no_ownership no_restart\n'
-  install -m 0600 /dev/stdin /root/.hermes-integration/config.yaml <<'HERMES_CONFIG'
-platforms:
-  telegram:
-    extra:
-      drop_pending_on_cold_boot: false
-HERMES_CONFIG
-
-
-  oc_user=proxyscene-oc-test
-  useradd --create-home --shell /bin/bash "$oc_user"
-  oc_uid="$(id -u "$oc_user")"
-  oc_group="$(id -gn "$oc_user")"
-  install -d -m 0755 /opt/openclaw /opt/openclaw/dist
-  install -m 0644 /dev/stdin /opt/openclaw/dist/index.js <<'OPENCLAW_HELPER'
-'use strict';
-
-if (process.argv[2] !== 'gateway') {
-  process.exit(2);
-}
-const fs = require('node:fs');
-if (process.argv[3] === 'call') {
-  fs.appendFileSync('/run/proxyscene-integration-targets/openclaw.rpc-calls', `${process.argv[4]}\n`);
-  process.stderr.write('unsupported fixture RPC\n');
-  process.exit(2);
-}
-fs.appendFileSync('/run/proxyscene-integration-targets/openclaw.starts', `${process.pid}\n`);
-setInterval(() => {}, 2147483647);
-OPENCLAW_HELPER
-  install -d -o "$oc_user" -g "$oc_group" -m 0700 \
-    "/home/$oc_user/.config" \
-    "/home/$oc_user/.config/systemd" \
-    "/home/$oc_user/.config/systemd/user" \
-    "/home/$oc_user/.openclaw"
-  install -o "$oc_user" -g "$oc_group" -m 0644 /dev/stdin \
-    "/home/$oc_user/.config/systemd/user/openclaw-gateway.service" <<OPENCLAW_UNIT
-[Unit]
-Description=proxyscene integration OpenClaw gateway
-# Lifecycle tests deliberately restart fixtures faster than normal gateways.
-StartLimitIntervalSec=0
-
-[Service]
-Type=simple
-Environment=OPENCLAW_SERVICE_MARKER=openclaw
-Environment=OPENCLAW_SERVICE_KIND=gateway
-Environment=HOME=/home/$oc_user
-ExecStart=/usr/bin/node --max-old-space-size=256 /opt/openclaw/dist/index.js gateway
-
-[Install]
-WantedBy=default.target
-OPENCLAW_UNIT
-  openclaw_config="/home/$oc_user/.openclaw/openclaw.json"
-  install -o "$oc_user" -g "$oc_group" -m 0600 /dev/stdin "$openclaw_config" <<'OPENCLAW_CONFIG'
-{
-  "preserved": {"value": 7},
-  "channels": {
-    "telegram": {
-      "proxy": null,
-      "preserved": true
-    }
-  }
-}
-OPENCLAW_CONFIG
-
-  loginctl enable-linger "$oc_user"
-  systemctl start -- "user-runtime-dir@${oc_uid}.service"
-  systemctl start -- "user@${oc_uid}.service"
-  wait_for "OpenClaw test user bus" test -S "/run/user/${oc_uid}/bus"
-  user_systemctl "$oc_user" "$oc_uid" daemon-reload
-  user_systemctl "$oc_user" "$oc_uid" enable --now -- openclaw-gateway.service
-  wait_for "OpenClaw fixture" user_systemctl "$oc_user" "$oc_uid" \
-    is-active --quiet -- openclaw-gateway.service
-  wait_for "OpenClaw fixture process start" target_start_count_greater_than openclaw 0
-
-  log "legacy Telegram files require exact Store ownership evidence"
-  legacy_drop_in=/etc/systemd/system/hermes-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf
-  legacy_env=/etc/openclaw-hermes-tg-proxy.env
-  install -d -m 0755 "$(dirname "$legacy_drop_in")"
-  install -m 0644 /dev/stdin "$legacy_drop_in" <<'LEGACY_DROP_IN'
-[Service]
-EnvironmentFile=-/etc/openclaw-hermes-tg-proxy.env
-LEGACY_DROP_IN
-  install -m 0600 /dev/stdin "$legacy_env" <<'LEGACY_ENV'
-# 由 proxyscene 管理
-TELEGRAM_PROXY=http://127.0.0.1:7892
-LEGACY_ENV
-
-  /usr/local/bin/proxyscene tg off
-  assert_file "$legacy_drop_in"
-  assert_file "$legacy_env"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "legacy Telegram files retained without ownership evidence"
-
-  legacy_state_tmp="$test_root/state-with-legacy-target.json"
-  jq '.telegram_targets = ["hermes-gateway.service"]' "$old_state" > "$legacy_state_tmp"
-  install -o root -g root -m 0600 "$legacy_state_tmp" "$old_state"
-  /usr/local/bin/proxyscene tg off
-  assert_no_path "$legacy_drop_in"
-  assert_contains "$legacy_env" 'TELEGRAM_PROXY=http://127.0.0.1:7892' \
-    "shared legacy Telegram env retained after exact migration"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "exact legacy Telegram ownership evidence cleared"
-  rm -f -- "$legacy_env"
-
-  hermes_before="$(target_start_count hermes)"
-  openclaw_before="$(target_start_count openclaw)"
-
-  env "PROXYSCENE_TG_SERVICES=hermes-gateway user:${oc_user}:openclaw-gateway" \
-    /usr/local/bin/proxyscene tg on
-  assert_json "$old_state" '.scene_enabled.telegram == true' "Telegram scene enabled"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "new Telegram ownership is not stored in legacy state"
-  assert_no_path /etc/openclaw-hermes-tg-proxy.env
-  assert_file \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  assert_contains \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf \
-    'Environment="TELEGRAM_PROXY=http://127.0.0.1:7892"' \
-    "Hermes direct Telegram proxy"
-  assert_contains \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf \
-    'Environment="HERMES_TELEGRAM_DISABLE_FALLBACK_IPS=1"' \
-    "Hermes fallback IP discovery disabled"
-  assert_no_path \
-    /etc/systemd/system/hermes-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf
-  assert_no_path \
-    "/home/$oc_user/.config/systemd/user/openclaw-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf"
-  assert_no_path \
-    "/home/$oc_user/.config/systemd/user/openclaw-gateway.service.d/90-proxyscene-telegram-proxy.conf"
-  for journal_path in \
-    /opt/proxyscene/telegram-proxy-journal.json \
-    /opt/proxyscene/telegram-proxy-journal.json.bak; do
-    assert_file "$journal_path"
-    assert_eq 600 "$(stat -c '%a' "$journal_path")" "Telegram journal mode"
-    assert_json "$journal_path" \
-      '.targets["hermes-gateway.service"].phase == "active"' \
-      "Hermes ownership journal active"
-  done
-  assert_json "$openclaw_config" \
-    '.channels.telegram.proxy == "http://127.0.0.1:7892" and .preserved.value == 7 and .channels.telegram.preserved == true' \
-    "OpenClaw proxy applied without collateral changes"
-  assert_file /opt/proxyscene/openclaw-proxy-journal.json
-  assert_eq 600 "$(stat -c '%a' /opt/proxyscene/openclaw-proxy-journal.json)" \
-    "OpenClaw journal mode"
-  jq -e --arg user "$oc_user" '.users[$user].phase == "active"' \
-    /opt/proxyscene/openclaw-proxy-journal.json >/dev/null \
-    || fail "OpenClaw journal was not committed active"
-  assert_json /opt/proxyscene/config.json \
-    '.inbounds[] | select(.tag == "telegram-http" and .port == 7892)' \
-    "Telegram HTTP inbound"
-  assert_json /opt/proxyscene/config.json \
-    '.inbounds[] | select(.tag == "telegram-socks" and .port == 7893)' \
-    "Telegram SOCKS inbound"
-  wait_for "Telegram HTTP listener" port_is_listening 7892
-  wait_for "Telegram SOCKS listener" port_is_listening 7893
-  wait_for "Hermes restart after proxy injection" \
-    target_start_count_greater_than hermes "$hermes_before"
-  wait_for "OpenClaw restart after proxy injection" \
-    target_start_count_greater_than openclaw "$openclaw_before"
-  assert_eq 1 "$(cat /run/proxyscene-integration-targets/hermes.fallback-ips-disabled)" \
-    "running Hermes received the fallback-discovery guard"
-  assert_contains /run/proxyscene-integration-targets/hermes.hooks 'gateway.systemd_stop_mark' \
-    "official Hermes planned-stop hook executed"
-  assert_contains /run/proxyscene-integration-targets/hermes.hooks 'gateway.cgroup_cleanup' \
-    "official Hermes cleanup hook executed"
-  assert_contains /run/proxyscene-integration-targets/openclaw.rpc-calls 'config.get' \
-    "OpenClaw attempted the read-only RPC before falling back"
-  assert_eq "$((openclaw_before + 1))" "$(target_start_count openclaw)" \
-    "unsupported RPC caused exactly one OpenClaw restart"
-  hermes_before="$(target_start_count hermes)"
-  openclaw_before="$(target_start_count openclaw)"
-  /usr/local/bin/proxyscene tg on
-  count_after="$(target_start_count hermes)"
-  assert_eq "$hermes_before" "$count_after" \
-    "unchanged Hermes reconciliation did not restart the service"
-  count_after="$(target_start_count openclaw)"
-  assert_eq "$openclaw_before" "$count_after" \
-    "unchanged OpenClaw reconciliation did not restart the service"
-
-  hermes_before="$(target_start_count hermes)"
-  openclaw_before="$(target_start_count openclaw)"
-  systemctl start -- proxyscene-restore.service
-  count_after="$(target_start_count hermes)"
-  assert_eq "$hermes_before" "$count_after" \
-    "unchanged boot restore did not restart Hermes"
-  count_after="$(target_start_count openclaw)"
-  assert_eq "$openclaw_before" "$count_after" \
-    "unchanged boot restore did not restart OpenClaw"
-
-  hermes_before="$(target_start_count hermes)"
-  rm -f /run/proxyscene-telegram-reload-crash
-  failure_output="$test_root/telegram-reload-crash.log"
-  # User systemd commands run as their persisted UID; the shared helper must
-  # be traversable by that UID instead of living below the root-only fixture.
-  assert_no_path "$trusted_fault_bin"
-  install -m 0755 "$fault_bin" "$trusted_fault_bin"
-  expect_failure "Telegram cleanup crash after unlink" "$failure_output" \
-    env \
-      PROXYSCENE_FAULT_MODE=kill-daemon-reload \
-      PROXYSCENE_FAULT_MARKER=/run/proxyscene-telegram-reload-crash \
-      /usr/local/bin/proxyscene tg off
-  rm -f -- "$trusted_fault_bin"
-  if [[ ! -f /run/proxyscene-telegram-reload-crash ]]; then
-    cat -- "$failure_output" >&2
-    fail "Telegram cleanup did not reach the crash injection point"
+  assert_telegram_stopped "$old_state"
+  if [[ "$baseline_version" == v0.13.0 ]]; then
+    verify_legacy_telegram_files "$test_root" "$old_state"
+    # Model an operator configuring the two fixed endpoints after migration.
+    # Earlier baselines keep their original, unconfigured client fixtures.
+    printf '\ntelegram:\n  proxy_url: http://127.0.0.1:7892\n' >> "$HERMES_HOME_DIR/config.yaml"
+    jq '.channels.telegram.proxy = "socks5h://127.0.0.1:7893"' "$OC_CONFIG" > "$test_root/operator-openclaw.json"
+    install -o "$OC_USER" -g "$OC_USER" -m 0600 "$test_root/operator-openclaw.json" "$OC_CONFIG"
+  else
+    install_telegram_clients
   fi
-  assert_json "$old_state" '.scene_enabled.telegram == true' \
-    "crashed Telegram cleanup left durable enabled state"
-  assert_no_path /etc/openclaw-hermes-tg-proxy.env
-  assert_no_path \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  assert_json /opt/proxyscene/telegram-proxy-journal.json \
-    '.targets["hermes-gateway.service"].phase == "restoring"' \
-    "crashed Hermes cleanup retained restoring ownership"
-  assert_json "$openclaw_config" \
-    '.channels.telegram.proxy == "http://127.0.0.1:7892"' \
-    "OpenClaw ownership survived earlier Hermes cleanup crash"
-
-  assert_file /opt/proxyscene/runtime-transition.json
-  expect_failure "Telegram mutation while recovery is pending" "$test_root/telegram-pending.log" \
-    /usr/local/bin/proxyscene tg off
-  /usr/local/bin/proxyscene recover
-  assert_no_path /opt/proxyscene/runtime-transition.json
-  assert_json "$old_state" '.scene_enabled.telegram == true' "Telegram recovery compensated to enabled scene"
-  assert_file /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  wait_for "Hermes compensation restart" target_start_count_greater_than hermes "$hermes_before"
-  /usr/local/bin/proxyscene tg off
-  assert_json "$old_state" '.scene_enabled.telegram == false' "Telegram retry disabled scene"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "Telegram retry retained an empty legacy target list"
-  assert_no_path /etc/openclaw-hermes-tg-proxy.env
-  assert_no_path \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  assert_json /opt/proxyscene/telegram-proxy-journal.json \
-    '.targets | length == 0' "Telegram retry cleared Hermes ownership"
-  assert_json /opt/proxyscene/telegram-proxy-journal.json.bak \
-    '.targets | length == 0' "Telegram retry cleared Hermes backup ownership"
-  assert_json "$openclaw_config" \
-    '(.channels.telegram | has("proxy")) and .channels.telegram.proxy == null and .preserved.value == 7 and .channels.telegram.preserved == true' \
-    "OpenClaw null proxy restored"
-  jq -e --arg user "$oc_user" '.users | has($user) | not' \
-    /opt/proxyscene/openclaw-proxy-journal.json >/dev/null \
-    || fail "OpenClaw journal ownership remained after successful restore"
-  wait_for "Hermes reconciliation restart after missing drop-in" \
-    target_start_count_greater_than hermes "$hermes_before"
-  assert_json /opt/proxyscene/config.json \
-    '[.inbounds[] | select(.tag == "telegram-http" or .tag == "telegram-socks")] | length == 0' \
-    "Telegram inbounds removed"
-  wait_for "removed Telegram HTTP listener" port_is_not_listening 7892
-  wait_for "removed Telegram SOCKS listener" port_is_not_listening 7893
-
-  remove_all_nodes_canary "$test_root" "$old_state" "$node_url" "$oc_user" "$oc_uid" \
-    "$openclaw_config" "$global_profile_original" "$global_apt_original"
-
-  hermes_installation_layout_canary "$test_root" "$old_state"
+  telegram_clients_snapshot > "$test_root/fixed-clients"
+  /usr/local/bin/proxyscene tg stop
+  assert_telegram_clients_unchanged "$test_root/fixed-clients"
+  remove_all_nodes_canary "$test_root" "$old_state" "$node_url" "$global_profile_original" "$global_apt_original"
 
   log "uninstall retries after restore-unit/main-unit partial completion"
   global_profile_concurrent='# operator replaced the profile while proxyscene was active'
@@ -1794,6 +1815,8 @@ LEGACY_ENV
   assert_json "$old_state" \
     '(.scene_enabled.global == false) and (.scene_enabled.dev == false) and (.scene_enabled.telegram == false)' \
     "uninstall retained disabled scene state"
+  assert_telegram_stopped "$old_state"
+  assert_telegram_clients_unchanged "$test_root/fixed-clients"
   assert_eq "$node_url" "$(jq -r '.nodes[0].raw_url' "$old_state")" \
     "uninstall retained original upgraded node"
   assert_eq "$global_profile_concurrent" \
@@ -1932,7 +1955,7 @@ outer_main() {
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
       apt-get install -y --no-install-recommends \
-        bash ca-certificates coreutils dbus dbus-user-session git iproute2 jq \
+        bash ca-certificates coreutils curl dbus dbus-user-session git iproute2 jq \
         libpam-systemd npm passwd procps python3-venv systemd systemd-sysv tar unzip util-linux
       apt-get clean
       exec /sbin/init

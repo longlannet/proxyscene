@@ -98,54 +98,6 @@ func (a *App) planTelegram(st *Store, enabled bool) (*telegramPlan, error) {
 	return a.planTelegramSelection(st, targets, enabled, nil)
 }
 
-func (a *App) planTelegramTransition(before, candidate *Store) (*telegramPlan, error) {
-	enabled := candidate.SceneEnabled[SceneTelegram]
-	if !enabled {
-		planningStore := cloneStore(candidate)
-		if before != nil {
-			planningStore.RuntimeConfig = cloneStore(before).RuntimeConfig
-		}
-		return a.planTelegram(planningStore, false)
-	}
-	targets, err := a.telegramTargets(candidate, false)
-	if err != nil {
-		return nil, err
-	}
-	authorized := map[string]bool{}
-	if before != nil && before.RuntimeConfig != nil {
-		selected := map[string]bool{}
-		for _, target := range targets {
-			selected[canonicalTelegramTargetName(target)] = true
-		}
-		for _, name := range before.RuntimeConfig.TGTargetServices {
-			target, err := parseSystemdTargetName(name)
-			if err != nil {
-				return nil, err
-			}
-			key := canonicalTelegramTargetName(target)
-			if !selected[key] && !containsString(a.cfg.TGTargetServices, name) {
-				authorized[key] = true
-			}
-		}
-		if before.RuntimeConfig.ManageOpenClawConfig && !a.cfg.ManageOpenClawConfig {
-			owned, err := a.loadOpenClawProxyJournal()
-			if err != nil {
-				return nil, err
-			}
-			for _, entry := range owned.Users {
-				for _, key := range entry.Targets {
-					authorized[key] = true
-				}
-			}
-		}
-	}
-	planningStore := cloneStore(candidate)
-	if before != nil {
-		planningStore.RuntimeConfig = cloneStore(before).RuntimeConfig
-	}
-	return a.planTelegramSelection(planningStore, targets, true, authorized)
-}
-
 func (a *App) planTelegramSelection(st *Store, targets []systemdTargetName, enabled bool, authorized map[string]bool) (*telegramPlan, error) {
 	hermes, err := a.loadTelegramProxyJournal()
 	if err != nil {

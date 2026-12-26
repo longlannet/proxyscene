@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
-	"path/filepath"
+
 	"reflect"
 	"strings"
 	"testing"
@@ -28,29 +28,25 @@ func assertRuntimeNoGlobalOwnership(t *testing.T, a *App, paths ...string) {
 		}
 	}
 }
-func TestRuntimeDiscoveryFailurePrecedesAllProductionEffects(t *testing.T) {
+func TestRuntimeRejectsNewLegacyTakeoverBeforeProductionEffects(t *testing.T) {
 	f, profile, apt := runtimeTransactionFixture(t)
 	before, _ := os.ReadFile(f.app.cfg.StorePath())
 	config := f.file(f.app.cfg.XrayConfig())
 	unit := f.file(f.unit)
-	root := t.TempDir()
-	writeTestUnitFile(t, filepath.Join(root, "hermes-gateway.service"), "[Service]\nExecStart=/usr/bin/python -m hermes_cli.main gateway run\n")
-	if err := os.Symlink("missing.service", filepath.Join(root, "dbus-org.freedesktop.timesync1.service")); err != nil {
-		t.Fatal(err)
-	}
 	old := telegramDiscoverTargetNames
 	t.Cleanup(func() { telegramDiscoverTargetNames = old })
 	telegramDiscoverTargetNames = func() ([]string, error) {
-		return discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: root, Manage: true}}, "")
+		t.Fatal("a new mutation attempted to discover gateways")
+		return nil, nil
 	}
 	err := f.app.commitStoreMutation(f.store, func(s *Store) error { s.SceneEnabled[SceneTelegram] = true; return nil }, storeRuntimeSyncTelegram)
-	if err == nil || !strings.Contains(err.Error(), "timesync1") {
-		t.Fatalf("expected precise discovery refusal: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "旧版 Telegram 接管") {
+		t.Fatalf("expected legacy takeover refusal: %v", err)
 	}
 	assertRuntimeNoGlobalOwnership(t, f.app, profile, apt)
 	after, _ := os.ReadFile(f.app.cfg.StorePath())
 	if !bytes.Equal(before, after) || !coreFilesEqual(config, f.file(f.app.cfg.XrayConfig())) || !coreFilesEqual(unit, f.file(f.unit)) || len(f.commands) != 0 || len(f.checked) != 0 {
-		t.Fatal("discovery failure changed runtime or reached core preparation")
+		t.Fatal("rejected takeover changed runtime or reached core preparation")
 	}
 	if pending, _ := f.app.hasRuntimeTransition(); pending {
 		t.Fatal("failed preflight created a production transition")
@@ -222,4 +218,94 @@ func TestRuntimeLegacyMissingConfigurationFailsBeforeCoreOrCleanup(t *testing.T)
 	if len(f.commands) != 0 || len(f.checked) != 0 {
 		t.Fatal("legacy preflight modified core")
 	}
+}
+
+func TestRuntimeTelegramLegacyMigration(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		t.Run(map[bool]string{true: "legacy-active", false: "journal-only"}[active], func(t *testing.T) {
+			h := newTelegramJournalTestHarness(t)
+			f, _, _ := runtimeTransactionFixture(t)
+			h.app = f.app
+			run := systemctlRun
+			restarts := 0
+			systemctlRun = func(label string, args ...string) error {
+				if len(args) > 0 && args[0] == "try-restart" && args[len(args)-1] == h.target().Service {
+					restarts++
+					return nil
+				}
+				return run(label, args...)
+			}
+			f.store.SceneEnabled[SceneTelegram] = active
+			if _, err := f.app.applyTelegram(f.store, []systemdTargetName{h.target()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.app.saveStore(f.store); err != nil {
+				t.Fatal(err)
+			}
+			original := f.file(h.systemPath)
+			restarts = 0
+			old := telegramDiscoverTargetNames
+			t.Cleanup(func() { telegramDiscoverTargetNames = old })
+			telegramDiscoverTargetNames = func() ([]string, error) {
+				t.Fatal("upgrade tried to discover new gateways")
+				return nil, nil
+			}
+			if err := f.app.bootRestoreWithStore(f.store, f.app.commitStoreMutation); err != nil {
+				t.Fatal(err)
+			}
+			for _, proxy := range []bool{true, false} {
+				if err := f.app.setSceneWithStore(f.store, SceneTelegram, proxy); !errors.Is(err, errLegacyTelegram) {
+					t.Fatalf("missing legacy stop guidance: %v", err)
+				}
+			}
+			next := NewApp(f.app.cfg)
+			next.cfg.TGHTTPPort += 100
+			if _, err := next.planRuntimeMutation(cloneStore(f.store), cloneStore(f.store), storeRuntimeSyncAll); !errors.Is(err, errLegacyTelegram) {
+				t.Fatalf("legacy endpoint changed before cleanup: %v", err)
+			}
+			if restarts != 0 || !original.Present || !coreFilesEqual(original, f.file(h.systemPath)) || f.store.SceneEnabled[SceneTelegram] != active || f.store.TelegramListener {
+				t.Fatal("boot or rejected switch changed legacy clients")
+			}
+			if err := f.app.setTelegramWithStore(f.store, false, false); err != nil {
+				t.Fatal(err)
+			}
+			if restarts != 1 || f.file(h.systemPath).Present || len(h.journal(t).Targets) != 0 {
+				t.Fatal("tg stop did not release the existing client exactly once")
+			}
+			if err := f.app.saveOpenClawProxyJournal(newOpenClawProxyJournal()); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.app.setSceneWithStore(f.store, SceneTelegram, false); err != nil {
+				t.Fatalf("empty journals blocked fixed listener: %v", err)
+			}
+			if restarts != 1 || f.file(h.systemPath).Present || !f.store.TelegramListener || f.store.SceneEnabled[SceneTelegram] {
+				t.Fatal("fixed listener touched a released gateway")
+			}
+		})
+	}
+}
+
+func TestRuntimeTelegramStatusUsesCommittedPorts(t *testing.T) {
+	f := newTelegramListenerRuntime(t)
+	if err := f.app.setSceneWithStore(f.store, SceneTelegram, false); err != nil {
+		t.Fatal(err)
+	}
+	before := cloneStore(f.store)
+	override := NewApp(f.app.cfg)
+	override.cfg.TGHTTPPort = 28892
+	override.cfg.TGSocksPort = 28893
+	override.cfg.runtimeOverrides.TGHTTPPort, override.cfg.runtimeOverrides.TGSocksPort = true, true
+	output, err := captureMainMenuTestOutput(t, func() error { return override.sceneCommand([]string{"tg", "status"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"直连", "http://127.0.0.1:17892", "socks5h://127.0.0.1:17893", "telegram.proxy_url", "channels.telegram.proxy"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("missing %q: %s", want, output)
+		}
+	}
+	if err := override.sceneCommand([]string{"tg", "off", "stop"}); err == nil {
+		t.Fatal("ambiguous command was accepted")
+	}
+	assertRuntimeStoreRecoveryFinished(t, f.app, before)
 }

@@ -178,6 +178,11 @@ func (a *App) renderXrayConfig(st *Store) ([]byte, error) {
 	rules := []any{}
 	outbounds := []any{}
 
+	addRoute := func(inboundTags []string, outbound map[string]any, sceneInbounds ...any) {
+		inbounds = append(inbounds, sceneInbounds...)
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": inboundTags, "outboundTag": outbound["tag"]})
+		outbounds = append(outbounds, outbound)
+	}
 	addScene := func(scene Scene, inboundTags []string, outboundTag string, sceneInbounds ...any) error {
 		if !st.SceneEnabled[scene] {
 			return nil
@@ -186,19 +191,19 @@ func (a *App) renderXrayConfig(st *Store) ([]byte, error) {
 		if err != nil {
 			return err
 		}
-		inbounds = append(inbounds, sceneInbounds...)
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": inboundTags, "outboundTag": outboundTag})
-		outbounds = append(outbounds, outbound)
+		addRoute(inboundTags, outbound, sceneInbounds...)
 		return nil
 	}
 
 	if err := addScene(SceneDev, []string{"dev-http"}, "proxy-dev", inbound("dev-http", a.cfg.ProxyHost, a.cfg.DevHTTPPort, "http", nil)); err != nil {
 		return nil, err
 	}
-	if err := addScene(SceneTelegram, []string{"telegram-http", "telegram-socks"}, "proxy-telegram",
+	telegramTags := []string{"telegram-http", "telegram-socks"}
+	telegramInbounds := []any{
 		inbound("telegram-http", a.cfg.ProxyHost, a.cfg.TGHTTPPort, "http", nil),
 		inbound("telegram-socks", a.cfg.ProxyHost, a.cfg.TGSocksPort, "socks", map[string]any{"udp": true}),
-	); err != nil {
+	}
+	if err := addScene(SceneTelegram, telegramTags, "proxy-telegram", telegramInbounds...); err != nil {
 		return nil, err
 	}
 	if err := addScene(SceneGlobal, []string{"global-http", "global-socks"}, "proxy-global",
@@ -206,6 +211,10 @@ func (a *App) renderXrayConfig(st *Store) ([]byte, error) {
 		inbound("global-socks", a.cfg.ProxyHost, a.cfg.GlobalSocksPort, "socks", map[string]any{"udp": true}),
 	); err != nil {
 		return nil, err
+	}
+	// Xray 默认使用第一个出口。直连始终排在所有代理之后，且只匹配关闭代理的 TG 固定入口。
+	if st.TelegramListener && !st.SceneEnabled[SceneTelegram] {
+		addRoute(telegramTags, map[string]any{"tag": "direct-telegram", "protocol": "freedom", "settings": map[string]any{}}, telegramInbounds...)
 	}
 	if len(inbounds) == 0 {
 		return nil, fmt.Errorf("没有已开启场景，无需生成 Xray 配置")

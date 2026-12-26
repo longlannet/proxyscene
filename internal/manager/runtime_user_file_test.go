@@ -278,7 +278,7 @@ func testRuntimeClawQuarantine(t *testing.T, published bool) {
 		t.Fatal(err)
 	}
 	before := h.config(t)
-	simulateUserFileCrash(t, h.configPath, published, func() error { return f.app.setSceneWithStore(f.store, SceneTelegram, false) })
+	simulateUserFileCrash(t, h.configPath, published, func() error { return f.app.setTelegramWithStore(f.store, false, false) })
 	assertUserFileRecovered(t, f, h.configPath)
 	if !bytes.Equal(before, h.config(t)) {
 		t.Fatal("OpenClaw configuration changed during recovery")

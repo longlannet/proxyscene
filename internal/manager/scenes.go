@@ -22,18 +22,16 @@ var (
 )
 
 func (a *App) toggleScene(scene Scene) error {
-	if err := requireRoot(); err != nil {
-		return err
-	}
-	return a.withStoreLock(func() error {
-		st, err := a.loadStore()
-		if err != nil {
-			return err
-		}
+	return a.withLockedStoreRoot(func(st *Store) error {
 		return a.setSceneWithStore(st, scene, !st.SceneEnabled[scene])
 	})
 }
 
+func needsXray(st *Store) bool {
+	return hasEnabledScene(st) || st != nil && st.TelegramListener
+}
+
+// Only enabled proxy routes require a node. A direct listener does not.
 func hasEnabledScene(st *Store) bool {
 	if st == nil {
 		return false
@@ -42,14 +40,7 @@ func hasEnabledScene(st *Store) bool {
 }
 
 func (a *App) setScene(scene Scene, enabled bool) error {
-	if err := requireRoot(); err != nil {
-		return err
-	}
-	return a.withStoreLock(func() error {
-		st, err := a.loadStore()
-		if err != nil {
-			return err
-		}
+	return a.withLockedStoreRoot(func(st *Store) error {
 		return a.setSceneWithStore(st, scene, enabled)
 	})
 }
@@ -61,7 +52,7 @@ func (a *App) setSceneWithStore(st *Store, scene Scene, enabled bool) error {
 	case SceneDev:
 		mode = storeRuntimeSyncDev
 	case SceneTelegram:
-		mode = storeRuntimeSyncTelegram
+		return a.setTelegramWithStore(st, true, enabled)
 	default:
 		return fmt.Errorf("未知场景：%s", scene)
 	}
@@ -93,19 +84,12 @@ func sceneName(scene Scene) string {
 	}
 }
 
-func (a *App) applyScene(st *Store, scene Scene) error {
+func (a *App) applyScene(scene Scene) error {
 	switch scene {
 	case SceneGlobal:
 		return a.applyGlobalWithJournal()
 	case SceneDev:
 		return a.applyDev()
-	case SceneTelegram:
-		targets, err := a.telegramTargets(st, false)
-		if err != nil {
-			return err
-		}
-		_, err = a.applyTelegram(st, targets)
-		return err
 	default:
 		return fmt.Errorf("未知场景：%s", scene)
 	}

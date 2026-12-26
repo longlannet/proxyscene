@@ -87,7 +87,7 @@ func (a *App) runtimeConfigDiffers(st *Store) bool {
 		// 旧 schema 没有可比较的 runtime baseline。没有外部运行态且本进程也没有
 		// 显式 runtime 覆盖时只需原地迁移；活动场景、待清理 ownership 或显式覆盖
 		// 则必须执行一次完整协调。
-		return hasEnabledScene(st) || len(st.TelegramTargets) > 0 || a.cfg.runtimeOverrides.any()
+		return needsXray(st) || len(st.TelegramTargets) > 0 || a.cfg.runtimeOverrides.any()
 	}
 	return !runtimeConfigsEqual(st.RuntimeConfig, a.cfg.runtimeConfig())
 }
@@ -244,6 +244,9 @@ func validateStoreSemantics(st *Store) (bool, error) {
 	}
 	if len(st.TelegramTargets) > maxTelegramTargets {
 		return false, fmt.Errorf("状态中的 Telegram 目标数超过上限 %d", maxTelegramTargets)
+	}
+	if st.TelegramListener && len(st.TelegramTargets) != 0 {
+		return false, fmt.Errorf("状态中的 Telegram 固定入口与旧接管记录冲突")
 	}
 	if len(st.Nodes) == 0 && hasEnabledScene(st) {
 		return false, fmt.Errorf("没有节点时不能保留已开启场景")
