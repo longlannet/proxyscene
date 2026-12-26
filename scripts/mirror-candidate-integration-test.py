@@ -167,6 +167,24 @@ def preserved(before,after,exact=False):
     for field in ('nodes','subscriptions','default_node_id','scene_nodes','scene_enabled','runtime_config'):
         assert after['state'].get(field)==before['state'].get(field),field
 
+def expected_upgrade_config(before):
+    # This fixture has exactly one VLESS endpoint. Permit only the known
+    # vnext -> flat settings migration, keeping the full-byte digest check
+    # for the resulting document and every later no-op.
+    raw=Path('/opt/proxyscene/config.json').read_bytes()
+    assert hashlib.sha256(raw).hexdigest()==before['config_sha256']
+    cfg=json.loads(raw)
+    outbound,=cfg['outbounds']
+    assert outbound['tag']=='proxy-global' and outbound['protocol']=='vless'
+    assert set(outbound['settings'])=={'vnext'}
+    endpoint,=outbound['settings']['vnext']
+    assert set(endpoint)=={'address','port','users'}
+    user,=endpoint['users']
+    assert user.keys().isdisjoint({'address','port'})
+    outbound['settings']={'address':endpoint['address'],'port':endpoint['port'],**user}
+    expected_bytes=(json.dumps(cfg,sort_keys=True,indent=2)+'\n').encode()
+    return hashlib.sha256(expected_bytes).hexdigest()
+
 interfaces=subprocess.check_output(['ip','-j','link'],text=True)
 (E/'links.json').write_text(interfaces)
 assert {entry['ifname'] for entry in json.loads(interfaces)}=={'lo'}
@@ -222,8 +240,10 @@ else:
             output=run(name,args,succeeds=False,trace=True)
             assert '另一个' in output or '锁' in output,output
             preserved(before,snapshot(),exact=True)
+    expected_config=expected_upgrade_config(before)
     run('default-running-self-update',['/usr/local/bin/proxyscene','update','--yes'],trace=True)
-    identity('candidate'); after=snapshot(); preserved(before,after)
+    identity('candidate'); after=snapshot()
+    preserved({**before,'config_sha256':expected_config},after)
     (E/'after-update.json').write_text(json.dumps(after,indent=2)+'\n')
     run('updated-current-check',['/usr/local/bin/proxyscene','update','--check'],trace=True)
     run('candidate-node-probe',['/usr/local/bin/proxyscene','node','test'])

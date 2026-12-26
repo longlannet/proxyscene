@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -145,15 +143,7 @@ func outboundPassword(t *testing.T, pn *parsedNode) string {
 	if !ok {
 		t.Fatalf("outbound 缺少 settings")
 	}
-	servers, ok := settings["servers"].([]any)
-	if !ok || len(servers) == 0 {
-		t.Fatalf("outbound 缺少 servers")
-	}
-	server, ok := servers[0].(map[string]any)
-	if !ok {
-		t.Fatalf("server 类型错误")
-	}
-	pw, _ := server["password"].(string)
+	pw, _ := settings["password"].(string)
 	return pw
 }
 
@@ -605,10 +595,116 @@ func TestVMessWebSocketTypeNoneRemainsCompatible(t *testing.T) {
 	}
 }
 
+func TestVMessDuplicateFieldsRejectedExceptReadingOldNodes(t *testing.T) {
+	for _, fields := range []string{
+		`"add":"one.example","add":"two.example"`,
+		`"add":"one.example","tls":"tls","tls":"none"`,
+		`"add":"one.example","tls":"tls","t\u006cs":"tls"`,
+	} {
+		payload := `{"v":"2","port":443,"id":"11111111-2222-3333-4444-555555555555",` + fields + "}"
+		raw := "vmess://" + base64.StdEncoding.EncodeToString([]byte(payload))
+		if _, err := prepareNode(raw); err == nil || !strings.Contains(err.Error(), "重复") || strings.Contains(err.Error(), "one.example") {
+			t.Fatalf("expected redacted duplicate-key error: %v", err)
+		}
+		if _, err := parseRuntimeNode(raw); err == nil {
+			t.Fatal("ambiguous VMess node allowed at runtime")
+		}
+		a, before := subscriptionUpdateFixture(t, "https://feed.example/sub")
+		err := a.updateSubscriptionsWithDownloader("1", func(src string) (preparedSubscription, error) {
+			return prepareSubscriptionBody(src, []byte(subscriptionFixtureBody+raw))
+		})
+		if err == nil {
+			t.Fatal("ambiguous VMess node allowed a destructive refresh")
+		}
+		assertSubscriptionStoreUnchanged(t, a, before)
+		before.Nodes = append(before.Nodes, Node{ID: "legacy", Name: "old", Protocol: "vmess", RawURL: raw})
+		if err := a.saveStore(before); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := a.loadStore()
+		if err != nil || loaded.findNode("legacy") == nil {
+			t.Fatalf("cannot read an existing VMess entry for cleanup: %v", err)
+		}
+		if err := removeNodeFromStore(loaded, "legacy"); err != nil || len(loaded.Nodes) != 1 {
+			t.Fatalf("legacy removal failed: %v", err)
+		}
+	}
+}
+
+func TestNodeAddOnlySwitchesActiveRouteWhenRequested(t *testing.T) {
+	f, _, _ := runtimeTransactionFixture(t)
+	withTemporaryNodeLocks(t)
+	oldID := f.store.DefaultNodeID
+	f.store.SceneNodes[SceneTelegram] = oldID
+	if err := f.app.saveStore(f.store); err != nil {
+		t.Fatal(err)
+	}
+	const raw = "trojan://test@new.example:443"
+	for _, explicit := range []bool{false, true} {
+		nodeMenuInput(t, raw+"\n")
+		args := []string{"add", "--stdin"}
+		if explicit {
+			args = append(args, "--set-default")
+		}
+		if err := f.app.nodeCommand(args); err != nil {
+			t.Fatal(err)
+		}
+		st, err := f.app.loadStore()
+		if err != nil || len(st.Nodes) != 2 || st.findNodeByURL(raw) == nil {
+			t.Fatalf("node not saved or duplicate added: %v", err)
+		}
+		wantID, restarts := oldID, 0
+		if explicit {
+			wantID, restarts = st.findNodeByURL(raw).ID, 1
+		}
+		if st.DefaultNodeID != wantID || st.selectedNodeID(SceneGlobal) != wantID || st.selectedNodeID(SceneTelegram) != oldID || f.restarts != restarts {
+			t.Fatalf("explicit=%t unexpected route or core restart count %d", explicit, f.restarts)
+		}
+	}
+}
+
+func TestNodeAddDefaultsOnlyForEmptyStore(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("node mutation requires root")
+	}
+	for _, empty := range []bool{false, true} {
+		a, before, calls := nodeMenuFixture(t, empty)
+		before.DefaultNodeID = ""
+		if err := a.saveStore(before); err != nil {
+			t.Fatal(err)
+		}
+		nodeMenuInput(t, "trojan://test@new.example:443\n")
+		if err := a.nodeCommand([]string{"add", "--stdin", "backup"}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := a.loadStore()
+		if err != nil || len(got.Nodes) != len(before.Nodes)+1 || got.selectedNodeID(SceneGlobal) != got.firstNodeID() {
+			t.Fatalf("unexpected first-node fallback: %v", err)
+		}
+		if empty && got.DefaultNodeID != got.firstNodeID() || !empty && (got.DefaultNodeID != "" || *calls != 0) {
+			t.Fatalf("wrong default policy for empty=%t", empty)
+		}
+	}
+}
+
 func TestNodeCommandSecretArgParsing(t *testing.T) {
 	add, err := parseNodeAddCommandArgs([]string{"--stdin", "office"})
-	if err != nil || !add.FromStdin || add.Name != "office" || add.Raw != "" {
+	if err != nil || !add.FromStdin || add.SetDefault || add.Name != "office" || add.Raw != "" {
 		t.Fatalf("add --stdin parse=%+v err=%v", add, err)
+	}
+	for _, args := range [][]string{{"--stdin", "--set-default", "office"}, {"--set-default", "--stdin", "office"}} {
+		got, err := parseNodeAddCommandArgs(args)
+		if err != nil || !got.SetDefault || !got.FromStdin || got.Name != "office" {
+			t.Fatalf("explicit default not parsed: %+v %v", got, err)
+		}
+	}
+	if got, err := parseNodeAddCommandArgs([]string{"--stdin", "--", "--set-default"}); err != nil || got.SetDefault || got.Name != "--set-default" {
+		t.Fatal("option-like name changed the default")
+	}
+	for _, args := range [][]string{{"--set-default"}, {"--stdin", "--stdin"}, {"--stdin", "--unknown"}, {"--stdin", "--set-default", "--set-default"}, {"--stdin", "a", "--set-default"}} {
+		if _, err := parseNodeAddCommandArgs(args); err == nil {
+			t.Fatalf("invalid node add arguments accepted: %q", args)
+		}
 	}
 	if _, err := parseNodeAddCommandArgs([]string{"trojan://secret@h:443", "office"}); err == nil {
 		t.Fatal("node URL positional argument must be rejected")
@@ -757,8 +853,8 @@ func TestMergeSpeedResultsRequiresUnchangedIDAndURL(t *testing.T) {
 	if len(fresh) != 1 || fresh["same"].LatencyMS != 10 {
 		t.Fatalf("fresh results mismatch: %+v", fresh)
 	}
-	if _, ok := st.SpeedResults["changed"]; ok {
-		t.Fatalf("changed RawURL retained stale result")
+	if saved, ok := st.SpeedResults["changed"]; !ok || saved.LatencyMS != 99 {
+		t.Fatalf("old batch modified a result saved under the current URL")
 	}
 	if _, ok := st.SpeedResults["removed"]; ok {
 		t.Fatalf("removed node retained stale result")
@@ -864,12 +960,32 @@ func TestGeneratedTransportConfigsPassPinnedXray(t *testing.T) {
 			if err := a.writeXrayConfigTo(st, config); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			output, err := exec.CommandContext(ctx, bin, "run", "-test", "-format", "json", "-config", config).CombinedOutput()
-			if err != nil {
-				t.Fatalf("Xray -test failed: %v\n%s", err, output)
+			requirePinnedXrayFile(t, bin, config)
+		})
+	}
+}
+
+// An in-place upgrade checks the existing config with the incoming binary
+// before the manager regenerates it. Keep these samples independent of the
+// current renderer so a core that drops the former layout fails the gate.
+func TestPinnedXrayLoadsLegacyOutboundLayouts(t *testing.T) {
+	bin := os.Getenv("PROXYSCENE_TEST_XRAY")
+	if bin == "" {
+		t.Skip("set PROXYSCENE_TEST_XRAY to check upgrades from nested outbound settings")
+	}
+	for name, outbound := range map[string]string{
+		"vless":       `{"protocol":"vless","settings":{"vnext":[{"address":"node.example","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none","flow":""}]}]},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"node.example"}}}`,
+		"vmess":       `{"protocol":"vmess","settings":{"vnext":[{"address":"node.example","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","alterId":0,"security":"auto"}]}]},"streamSettings":{"network":"raw","security":"none"}}`,
+		"trojan":      `{"protocol":"trojan","settings":{"servers":[{"address":"node.example","port":443,"password":"synthetic"}]},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"node.example"}}}`,
+		"shadowsocks": `{"protocol":"shadowsocks","settings":{"servers":[{"address":"node.example","port":8388,"method":"aes-128-gcm","password":"synthetic"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := filepath.Join(t.TempDir(), "previous-config.json")
+			content := `{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":7890,"settings":{}}],"outbounds":[` + outbound + `]}`
+			if err := os.WriteFile(config, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
 			}
+			requirePinnedXrayFile(t, bin, config)
 		})
 	}
 }
@@ -921,11 +1037,13 @@ func TestPinnedXrayRejectsRemovedModesButKeepsStoredNodesReadable(t *testing.T) 
 	for _, raw := range []string{
 		"vless://11111111-1111-1111-1111-111111111111@example.com:443?security=none",
 		"trojan://secret@8.8.8.8:443?security=none",
+		"trojan://secret@198.51.100.1:443?security=none",
+		"trojan://secret@100.64.0.1:443?security=none",
 		"ss://none:secret@example.com:8388",
 		"ss://plain:secret@example.com:8388",
 	} {
 		t.Run(raw, func(t *testing.T) {
-			if _, err := prepareNode(raw); err == nil || !strings.Contains(err.Error(), "Xray v26.9.9") {
+			if _, err := prepareNode(raw); err == nil || !strings.Contains(err.Error(), "当前 Xray") {
 				t.Fatalf("import should explain removed mode: %v", err)
 			}
 			prepared, err := prepareStoredNode(raw)

@@ -24,7 +24,7 @@ class Fixture(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="proxyscene-mirror-test-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.names = sorted(mirror.FIXED_ASSETS | {"xray_source_v26.9.9.tar.gz"})
+        self.names = sorted(mirror.FIXED_ASSETS | {"xray_source_v26.11.9.tar.gz"})
         self.files = {name: ("unexecuted, unextracted fixture: " + name + "\n").encode() for name in self.names if name != "checksums.txt"}
         self.files["checksums.txt"] = self.checksums()
         self.info = {

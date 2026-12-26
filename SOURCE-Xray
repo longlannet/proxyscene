@@ -1,32 +1,35 @@
 Xray-core Corresponding Source Notice
 =====================================
 
-The unmodified Xray-core executable in the proxyscene offline bundles is from:
+The proxyscene bundles contain a reproducible build of Xray-core. The Go
+sources of Xray-core are unchanged. The build selects newer dependencies.
 
-- Release: v26.9.9 (upstream prerelease, selected after four-architecture verification)
-- Source commit: 52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120
-- Upstream source: https://github.com/XTLS/Xray-core/tree/v26.9.9
-- Upstream build Go version recorded in the ELF: go1.27.1
+- Upstream tag v26.11.9
+- Source commit 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+- https://github.com/XTLS/Xray-core/tree/v26.11.9
+- Build marker v26.11.9-proxyscene.1, Go 1.27.5
+- Dependency pins include github.com/pion/dtls/v3 v3.1.16,
+  golang.org/x/net v0.65.0 and github.com/klauspost/compress v1.20.4.
 
-The same immutable proxyscene GitHub Release carries
-`xray_source_v26.9.9.tar.gz`. Its SHA256 is listed in that Release's
-`checksums.txt`. The source archive contains the exact Xray-core source module
-and the source module zip, go.mod, and module metadata for every Go module
-recorded in the redistributed ELF by `go version -m`. It also contains the
-license and notice collection used by the binary bundle.
+The matching proxyscene release includes xray_source_v26.11.9.tar.gz.
+Verify its SHA256 against that release's checksums.txt. Extract the archive,
+enter xray_source_v26.11.9, and run the following with Go 1.27.5 installed.
 
-The upstream Linux build command is recorded in Xray-core's release workflow.
-For ordinary Linux targets it builds `./main` with CGO disabled, trim paths,
-disabled VCS stamping, `-gcflags=all=-l=4`, and linker flags that set the Xray
-build identifier and remove the Go build ID. See the exact source and workflow
-at the commit above for the authoritative build instructions.
+    sha256sum -c source-manifest.sha256
+    bash build.sh amd64 ./out
+    sha256sum ./out/xray
 
-proxyscene does not modify the Xray-core executable. The Xray-core project is
-licensed under MPL-2.0. The linked dependency set includes GPL-3.0-or-later,
-LGPL-3.0-with-linking-exception, MPL-2.0, and permissively licensed modules;
-their exact versions, Go module sums, licenses, and notices are recorded in
-`THIRD_PARTY_LICENSES-Xray`.
+The other supported targets are arm64, 386 and armv7. Compare the resulting
+digest with XRAY_SHA256_* in the matching install.sh. The script also lives
+in scripts/xray/ in the proxyscene checkout. It uses the included go.mod and
+go.sum with the standard Go module loader. The first build needs access to a
+Go module proxy or an appropriately populated cache.
 
-The generated proxyscene routing configuration does not use `geoip.dat` or
-`geosite.dat`. Those data files are not extracted, installed, or redistributed
-by current proxyscene releases.
+MODULES.tsv identifies the exact source zip, go.mod, and Go proxy metadata
+for Xray-core and every Go module linked into the executable. The archive
+also includes the license and notice collection used by the binary bundle.
+
+Xray-core is licensed under MPL-2.0. See LICENSE-Xray for its license and
+THIRD_PARTY_LICENSES-Xray for the versions, checksums, licenses and notices
+of its dependencies. The generated routing configuration does not use
+geoip.dat or geosite.dat. Neither data file is bundled.

@@ -4,23 +4,15 @@ proxyscene 正式发布默认同时包含 GitHub 和 `https://dl.ll.cd/proxyscen
 
 ## 发布流程
 
-1. 从 `main` 启动正式 `Release`，输入新稳定版本。构建前必须确认仓库变量 `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`；缺失或禁用会阻止本次发布。
-2. GitHub Actions 完成全部构建、测试、漏洞扫描、双重构建比对和 systemd canary 门禁，然后创建并公开 GitHub immutable Latest。
-3. GitHub 发布后验证确认 tag、commit、不可变状态、Latest、正文及全部资产 digest 和下载字节。仅当这些检查全部成功，才自动启动必须执行的镜像 job。
-4. 镜像工作流从固定 GitHub 仓库验证 tag、commit、Release ID、不可变状态和精确 11 项资产；下载并核对 GitHub digest、实际大小及 `checksums.txt`。
-5. 专用 SSH 接收端执行 `proxyscene-mirror sync vMAJOR.MINOR.PATCH`。服务器独立从 GitHub 拉取并校验相同资产，在私有暂存目录准备完整版本，以不覆盖的原子目录重命名提交；另原子发布 `metadata/<tag>.json`，保存 schema_version=1、版本身份、更新说明和原 11 项资产的大小/SHA256。
-6. 工作流从公开 HTTPS 镜像下载全部 11 项文件，与原始 GitHub 下载逐字节比较，并核对公开版本元数据。
-7. 仅当选中 tag 仍是 GitHub Latest，才执行 `proxyscene-mirror promote TAG`。服务器重新核对 GitHub Latest、本地完整版本及单调版本顺序，原子更新 `latest.json`；工作流再次验收。
+1. 在 `main` 的目标提交准备 `docs/releases/<tag>.md`，确认 CI 通过、仓库已启用不可变发布、`PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`。从 `main` 启动 `Release`，输入新的稳定版本 `vMAJOR.MINOR.PATCH`。让工作流创建 tag。
+2. 构建开始时，`scripts/release_preflight.py` 核对 GitHub Latest 为公开的不可变稳定版，tag 直接指向 commit。镜像 `latest.json` 的 `version`、`tag`、`base_url`、`commit`、`release_id`、`published_at` 必须与这一版本的预期身份完全一致。候选版本按三个整数比较，必须严格高于两端当前版本，且不能占用已有 tag 或 Release。任一端不可读或不一致都会阻止发布。
+3. 只读构建任务执行测试和漏洞检查，在两个独立目录构建 amd64、arm64、386、armv7，逐字节比较并校验产物。隔离的 systemd 演练覆盖 v0.8.0、v0.9.2、v0.11.0、v0.12.3 升级及 v0.7.1 缺少历史配置时的安全拒绝。另用 v0.11.0 在隔离镜像中演练自更新。Actions 保留 `release-set` 和 `release-notes` 各 7 天。
+4. 构建通过后，`mirror-preflight` 使用 `release-mirror` 环境核对固定的 SSH 主机密钥并以专用密钥认证。它不发送远程命令，不执行 `sync` 或 `promote`，不写入镜像。接着 `release-preflight` 再次执行第 2 步。
+5. 仅 `publish` 有 `contents: write`。它复核 `main`、目标 tag 和 Release 是否可用、资产校验清单，创建草稿并上传资产和说明，最后公开并标记为 Latest。只读 `verify` 检查公开 tag、commit、稳定版和不可变状态、Latest、正文及全部资产的 GitHub 摘要、下载字节和 `checksums.txt`。
+6. `verify` 成功后，`mirror-publish.yml` 才进入同步模式，独立从 GitHub 校验并下载完整的 11 项资产。专用 SSH 接收端执行 `proxyscene-mirror sync TAG`，由服务器自行从 GitHub 获取同一发布，在私有暂存目录校验并以不覆盖的原子重命名提交完整版本目录。另原子发布 `metadata/<tag>.json`，包含版本身份、说明、11 项资产的大小和 SHA256，格式为 `schema_version=1`。
+7. 工作流匿名下载公开镜像的全部资产和元数据，逐字节核对。仅当该 tag 仍为 GitHub Latest 时，才调用 `proxyscene-mirror promote TAG`。接收端复核 GitHub Latest、本地资产、元数据和版本顺序，原子更新 `latest.json`。工作流再次从公网验收。默认安装入口和 `proxyscene update --check` 此时可发现新版本。
 
-镜像失败时整个发布仍未完成，不会删除或重建已经发布的 GitHub Release；修复后从 `main` 单独运行 `Mirror release`，输入相同 tag 重试。该入口也可归档已发布的旧版本，但不能降低 Latest。已存在的版本只能以完全相同内容幂等重试，不能覆盖或修补公开的半成品目录。格式损坏或不规范的现存 `latest.json` 会阻断更新，不能被当作首次发布。已有索引用于记录本地版本高水位；同一 tag 的身份信息不能改写，新 tag 则独立按 GitHub 身份与资产重新验证。
-
-```bash
-gh workflow run 'Mirror release' --ref main -f tag=v0.9.2
-```
-
-镜像 job 依赖正式 `Release` 的发布后 `verify` job，不与 GitHub 发布并行。手动同步也要求仓库变量 `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`。自动与手动入口使用相同 concurrency group，并由服务器上的文件锁串行化实际写入。
-
-自动发布和手动重试都调用同一个镜像工作流，并显式传递 `MIRROR_SSH_KEY`、`MIRROR_KNOWN_HOSTS` 两个 Secret 名称；实际部署凭据仍从仅允许 main 的 `release-mirror` Environment 取得。
+SSH 预检与实际同步都使用 `mirror-publish.yml`。预检使用独立的并发组，只证明主机身份和密钥认证有效。接收端能否访问 GitHub、磁盘是否足够及 HTTPS 服务是否正确仍需在正式同步时验证。自动同步和手动重试共用同一个部署并发组，服务器再以文件锁串行化实际写入。
 
 ## 一次性部署
 
@@ -51,7 +43,7 @@ restrict,command="/usr/bin/python3 -I /usr/local/libexec/proxyscene-mirror/mirro
 
 将 [deploy/nginx/proxyscene.conf](../deploy/nginx/proxyscene.conf) 安装到 dl.ll.cd 现有 HTTPS server 的 include 目录。宝塔常用路径是 `/www/server/panel/vhost/nginx/extension/dl.ll.cd/proxyscene.conf`；须先核对实际站点 include、document root 与 nginx 可执行文件。
 
-该文件只增加 `/proxyscene` 路由，不改其它项目：固定 tag 文件长期 immutable 缓存；`latest.json` 禁缓存；禁止符号链接、目录索引、隐藏文件、非白名单路径和写方法。先执行实际 nginx 的 `-t`，成功后才 reload。保持原站点 TLS 和证书配置。
+该文件只增加 `/proxyscene` 路由。固定 tag 资产和 `metadata/<tag>.json` 使用一年 immutable 缓存，根路径 `install.sh` 与 `latest.json` 禁止缓存。禁止符号链接、目录索引、隐藏文件、非白名单路径和写方法。先执行实际 nginx 的 `-t`，成功后才 reload。保持原站点 TLS 和证书配置。
 
 根目录 `install.sh` 是固定引导入口，Nginx 精确 alias 到 `/usr/local/libexec/proxyscene-mirror/bootstrap-install.sh`（root:root 0644）；发布账号不能修改它。入口文件完整下载后才执行，客户端仅访问 dl.ll.cd。它不写入默认版本号，正常发版只通过 `latest.json` 切换版本；引导逻辑修改经过仓库 CI 后单独原子部署，禁止缓存。首次执行该入口意味着信任镜像域名及服务器。
 
@@ -63,33 +55,52 @@ restrict,command="/usr/bin/python3 -I /usr/local/libexec/proxyscene-mirror/mirro
 
 使用独立 Environment `release-mirror`，只允许 main 部署。配置环境变量 `MIRROR_HOST`、`MIRROR_PORT`、`MIRROR_USER`；后者为本项目的 `psmirror`。配置环境 Secret `MIRROR_SSH_KEY`、`MIRROR_KNOWN_HOSTS`。按组织策略设置部署保护；不要借用其它项目的发布 Secret。
 
-全部部署检查通过后，最后设置仓库级变量 `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`。将其改为 false 或删除变量，会同时阻止新正式发布和手动镜像同步，不会只跳过镜像，也不会改动已有 GitHub Release 或镜像版本文件。镜像工作流只有 contents:read 权限，不执行待镜像 tag 内的代码，所有验证代码来自发起工作流的 main 提交。
+在首次启用正式发布前，先确保镜像已有与 GitHub Latest 一致的稳定索引。全新镜像可在接收端部署完毕后启用仓库变量，使用下文的 `Mirror release` 同步已有的、经核验的 GitHub Latest，再发起新的 `Release`。
+
+全部部署配置就绪后，设置仓库级变量 `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`。将其改为 false 或删除变量，会同时阻止新正式发布和手动镜像同步，不会只跳过镜像，也不会改动已有 GitHub Release 或镜像版本文件。镜像工作流只有 contents:read 权限，不执行待镜像 tag 内的代码，所有验证代码来自发起工作流的 main 提交。
 
 ## 验证与故障恢复
 
-本地运行：
+| 故障阶段 | 处理方式 |
+| --- | --- |
+| 两端 Latest 不一致或读取失败 | 核对 GitHub 的公开版本、实际 tag commit 和镜像索引，检查网络和缓存。如果前一次发布尚未同步，先核实 GitHub 验收结果并同步同一版本。不要手改 `latest.json`。 |
+| SSH 预检失败 | 检查 `release-mirror` 的主机、端口、账号、主机密钥和专用部署密钥。此时工作流尚未公开 GitHub Release。 |
+| GitHub 草稿或验证中断 | 先核对同名 tag、草稿、公开状态、目标提交和资产。如果已公开，保留原 Release，解决问题后重试只读验证。 |
+| GitHub 已验证，镜像同步、提升或最终验收失败 | 保留不可变 Release 和镜像现有目录，检查工作流记录、接收端日志、磁盘和公开 HTTPS 响应。修复后以相同 tag 重试 `Mirror release`，再核对两端版本和用户看到的更新。 |
+
+手动重试前将 `TAG` 设为已公开、已核验的目标 tag。该流程从 `main` 运行，使用同一部署环境，要求 `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`。
+
+```bash
+gh workflow run 'Mirror release' --ref main -f tag="${TAG:?请先设置已发布的目标 tag}"
+```
+
+手动同步旧版本只归档资产，不会降低 Latest。已有版本和元数据仅接受内容完全一致的幂等重试。损坏的索引和冲突的元数据会阻止写入，需要保留证据并人工核查。若在 `promote` 之后才发生验收故障，客户端可能已看到新版，先读取实际的 `latest.json`。
+
+可在本地运行以下离线测试。
 
 ```bash
 python3 -B -m unittest discover -s scripts -p '*mirror*test.py' -v
+python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
 sudo -- bash scripts/bootstrap-test.sh
+sudo -- python3 -I -B scripts/bootstrap-install-test.py
 ```
 
-独立准备和验收（输出目录须不存在）：
+以下命令独立验收当前稳定版本。将 `TAG` 设为已经核实的 GitHub Latest。输出目录和记录文件须不存在。检查归档版本时去掉 `--stable`。
 
 ```bash
-python3 -I scripts/mirror_release.py prepare --tag v0.9.2 \
+python3 -I scripts/mirror_release.py prepare --tag "${TAG:?请先设置当前稳定版本}" \
   --directory /tmp/proxyscene-canonical --record /tmp/proxyscene-release.json
-python3 -I scripts/mirror_release.py verify --tag v0.9.2 \
+python3 -I scripts/mirror_release.py verify --tag "${TAG:?请先设置当前稳定版本}" \
   --directory /tmp/proxyscene-canonical --output /tmp/proxyscene-public --stable
 ```
 
-验收结果写入 `<output>.result.json`，不混入 11 项资产目录。工作流保留相同结果及版本记录。接收端中断、磁盘不足、现存目录冲突或公开验收失败时，先保留证据并核查错误；不可为了重试删除或覆盖一个已经公开的版本。版本及元数据同步成功而 Latest 未更新时，可重复同版本工作流，已有完整版本会通过幂等检查。
+验收结果写入 `<output>.result.json`，不混入 11 项资产目录。工作流将版本记录和可用的验收结果作为 `mirror-verification` 保留 14 天。
 
 生产接入前运行隔离验收。它需要 Docker 权限、已存在的 Debian 13 镜像，以及容器访问 Debian 软件源和 GitHub；不会自动拉取镜像：
 
 ```bash
 PROXYSCENE_MIRROR_CONTAINER_TEST=1 \
-  PROXYSCENE_MIRROR_TEST_TAG=v0.9.2 \
+  PROXYSCENE_MIRROR_TEST_TAG="${TAG:?请先设置当前稳定版本}" \
   bash scripts/mirror-integration-test.sh
 ```
 

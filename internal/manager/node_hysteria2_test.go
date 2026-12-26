@@ -1,9 +1,14 @@
 package manager
 
 import (
+	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestHysteria2PreservesAuthTLSAndSalamander(t *testing.T) {
@@ -89,6 +94,12 @@ func TestHysteria2ConfigsPassPinnedXray(t *testing.T) {
 // A live TCP service at the same address must never make a UDP-only node win
 // auto-selection. This catches the previous TCP-only probe's false positive.
 func TestHysteria2TCPListenerCannotWinAutoSelection(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("a TCP-only listener forwarded a Hysteria2 request")
+	}))
+	defer target.Close()
+	opts := probeFixtureOptions(t, target)
+	opts.requestTimeout = time.Second
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -96,15 +107,18 @@ func TestHysteria2TCPListenerCannotWinAutoSelection(t *testing.T) {
 	defer listener.Close()
 	a := testApp(t)
 	node := Node{ID: "hy2-test", RawURL: "hy2://synthetic-secret@" + listener.Addr().String()}
-	if err := a.testNode(node); err == nil {
-		t.Fatal("plain TCP listener unexpectedly passed proxy validation")
-	}
-	results, err := a.runSpeedTests([]Node{node})
+	results, err := runNodeProbeBatch(context.Background(), []Node{node}, nodeProbeConcurrency, func(ctx context.Context, n Node) (time.Duration, error) {
+		pn, err := parseRuntimeNode(n.RawURL)
+		if err != nil {
+			return 0, err
+		}
+		return a.probeParsedNode(ctx, pn, opts)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(results) != 1 || results[0].Success {
-		t.Fatal("UDP node incorrectly marked as TCP-reachable")
+	if len(results) != 1 || results[0].Success || !strings.Contains(results[0].Error, "节点 HTTPS") {
+		t.Fatalf("UDP-only node must fail during the proxy request: %+v", results)
 	}
 	if fastestNodeID(map[string]SpeedResult{node.ID: results[0]}) != "" {
 		t.Fatal("UDP node incorrectly selected as fastest")

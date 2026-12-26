@@ -20,9 +20,35 @@ configuration, including proxy values with embedded credentials.
 
 The release workflow on the default branch uses GitHub Release assets plus SHA256 only. There are no detached publisher signature assets or signing secrets. This model starts with `v0.8.0`; the published `v0.7.1` predates it and remains a legacy mutable release that the installer intentionally rejects.
 
-Before dispatching a release, administrators enable immutable releases in GitHub Settings and use an account with Administration read permission to confirm that the setting remains enabled. The workflow's `GITHUB_TOKEN` does not have Administration permission, so it cannot reliably read that repository setting. Release is initiated only with `workflow_dispatch` from `main`; operators provide a strict stable `vMAJOR.MINOR.PATCH` version and do not create or push the tag. The build job pins the selected current `main` commit and retains module verification, formatting, normal and race tests, static and vulnerability analysis, two byte-identical four-architecture builds, exact archive and checksum verification, and the disposable Debian 13 systemd install/upgrade canary. Only the publish job has `contents: write`. It confirms that `main` has not moved and that the target tag and Release do not exist, creates a draft, uploads the complete asset set, and only then publishes it as Latest.
+Before dispatch, an administrator with Administration read permission should confirm that
+immutable releases are enabled in GitHub Settings. The workflow token cannot reliably read this
+setting. Dispatch `Release` from `main` with a new stable `vMAJOR.MINOR.PATCH`. Leave tag creation
+to the workflow. Include the reviewed `docs/releases/<tag>.md` in the selected commit.
 
-A following read-only job requires the API to report a non-draft, non-prerelease immutable Latest Release. It confirms that the created tag points to the tested commit, compares the exact asset set and GitHub-computed SHA256 digests with the local release set, downloads every asset for a byte-for-byte comparison, and verifies the downloaded `checksums.txt`. There is no protected Environment, tag ruleset, bypass configuration, or repository-variable acknowledgement requirement for GitHub publication. Mirror publication is mandatory and starts only after GitHub verification succeeds.
+The read-only build job requires `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true` and pins the
+current `main` commit. Before building, `scripts/release_preflight.py` requires GitHub Latest
+to be a published, immutable stable release with a tag pointing directly to a commit. The
+mirror's `latest.json` must match the version, tag, canonical mirror URL, commit, release ID and
+publication timestamp. The candidate must be strictly newer and its tag and release must be
+unused. An unavailable or inconsistent channel blocks publication.
+
+Checks include module verification, formatting, normal and race tests, static and vulnerability
+analysis, two byte-for-byte matching builds for each of four architectures, and exact archive
+and checksum validation. Disposable Debian systemd tests cover upgrades from v0.8.0, v0.9.2,
+v0.11.0 and v0.12.3, plus safe refusal of v0.7.1 installations lacking historical runtime
+configuration. The workflow retains the `release-set` and `release-notes` artifacts for seven days.
+
+After the build and tests, a read-only job uses the `release-mirror` environment to check the
+pinned SSH host key and authenticate the dedicated deployment key without sending a remote command.
+This confirms access only. Server-side validation, storage and publication are checked during
+the actual deployment. A second read-only job repeats the stable-channel and candidate checks.
+
+Only `publish` has `contents: write`. It rechecks `main`, tag and release availability and the
+artifact checksums before creating a draft, uploading the complete asset set and publishing it
+as Latest. The read-only `verify` job checks the tag's target commit, published notes, immutable
+stable status and Latest. It compares GitHub SHA256 digests with the exact local set, downloads
+every asset for a byte-for-byte comparison and verifies `checksums.txt`. Only successful
+verification allows the automatic mirror sync to start.
 
 If draft creation, asset upload, or publication is interrupted, do not blindly rerun the whole workflow. First inspect the same-name tag, draft/Release, target commit, and asset set. Remove an unpublished residual draft/tag manually only after that review, or rerun only a pending read-only verification job. The workflow never automatically deletes release objects.
 
@@ -34,11 +60,13 @@ itself relies on HTTPS and control of the mirror host; checks performed by that 
 retroactively authenticate the script. SHA256 detects damaged or inconsistent downloads, not an
 independent publisher identity. There are no detached signatures or signing secrets.
 
-The explicit GitHub installation recipes and `update --source github` retain GitHub immutable
-Release, tag/commit and canonical asset validation. Download scripts fully into root-only private
-staging before execution; do not execute mutable branch scripts or user-writable files as root.
-GitHub-direct online installation still fixes one tag and uses its canonical checksums; a custom
-`PROXYSCENE_BASE_URL` changes only the manager archive location.
+The explicit `update --source github` mode checks GitHub's immutable release, tag commit and
+asset digests. GitHub-direct online installation checks the selected release tag and immutable
+status, then downloads `checksums.txt` from that tag's GitHub release. `PROXYSCENE_BASE_URL`
+can point to a mirror of the bundle or standalone manager archive. For bundles,
+`XRAY_RELEASE_BASE` takes precedence. Neither overrides the GitHub checksum source.
+Download scripts fully into root-only private staging before execution. Avoid running mutable
+branch scripts or user-writable files as root.
 
 ## Mirror Boundaries
 
@@ -58,11 +86,10 @@ mirror URLs, reject redirects and metadata/asset inconsistency, and never fall b
 Explicit GitHub mode is a separate user choice. Installed-version checks reject automatic downgrades;
 replacement and initial absence are rechecked under the installer lock.
 
-Every official release includes both GitHub and `dl.ll.cd`. Before building or publishing to GitHub,
-the Release workflow requires `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`; a missing or disabled
-configuration blocks the release instead of skipping the mirror. All build and test gates, immutable
-GitHub publication, and the complete post-publication verification must succeed before the required
-`mirror-publish.yml` job starts. The dedicated non-root receiver accepts only fixed-tag
+Every official release includes both GitHub and `dl.ll.cd`. Disabling
+`PROXYSCENE_RELEASE_MIRROR_CONFIGURED` blocks new releases and manual mirror syncs.
+The shared `mirror-publish.yml` workflow separates the pre-publication SSH check from
+post-verification sync and promotion. The dedicated non-root receiver accepts only fixed-tag
 `sync` and `promote` forced commands; it fetches and validates assets from GitHub itself, stages files
 outside the public tree, and atomically publishes a complete version directory plus its metadata. After CI anonymously
 compares all 11 public assets and the metadata, promotion atomically updates `latest.json` and rejects downgrades.
@@ -73,23 +100,27 @@ See [mirror publishing](docs/mirror-publishing.md) for deployment and recovery.
 
 ## Installer Boundaries
 
-The online manager archive is size-limited and must have exactly one matching entry in the fixed
+Each online bundle or manager archive is size-limited and must have exactly one matching entry in the fixed
 release's `checksums.txt`. The extracted manager must be a regular, non-symlink ELF for the current
 architecture. Metadata, download, and checksum failures stop the Release installation; there is no
 implicit source fallback. Source compilation requires explicit `PROXYSCENE_BUILD_FROM_SOURCE=1`
 and an `install.sh` physically located in the intended source checkout containing `go.mod`.
 
-Xray is fixed at `v26.9.9`, an upstream prerelease selected because the latest
-upstream stable still uses an affected toolchain. All four archives are checked
-against official digests; the exact source and matching compiler are checked for
-vulnerable imported packages before publishing. The repository stores an independently reviewed SHA256 for each
-supported archive (`amd64`, `arm64`, `386`, and `armv7`); the installer and bundle builder do not
-trust a checksum downloaded beside the Xray archive. A custom HTTPS mirror must serve identical
-bytes or be paired with an explicit `XRAY_ZIP_SHA256`. Existing Xray files are replaced on normal
-online installs; `SKIP_XRAY_INSTALL=1` accepts only a root-owned, non-writable, regular non-symlink
-ELF for the current architecture. `xray-version.txt` claims `v26.9.9` only for the pinned official
-digest path. A custom archive is marked `custom-sha256:<archive digest>` and a retained binary is
-marked `existing-sha256:<binary digest>`, so an unverifiable upstream version is never invented.
+The default online installation fetches the same versioned bundle as offline
+installation. It checks the release digest, internal manifest, architecture and
+the pinned SHA256 of the Xray executable. Custom and retained Xray installations
+use the standalone manager archive. A custom ZIP requires an explicit
+`XRAY_ZIP_SHA256`. The retained executable must be a root-owned, non-symlink
+regular ELF of the right architecture without group or other write access.
+Custom and retained components carry `custom-sha256:` and `existing-sha256:`
+provenance respectively.
+
+The pinned `v26.11.9-proxyscene.1` build uses the Xray v26.11.9 source tree
+with updated DTLS, compress and x/net modules. It accepts both legacy nested
+and current flat outbound settings. The exact compiler, module graph, four
+Linux executable digests, build script and source archive are checked during
+release verification. The imported-package check has no advisory exclusions.
+See `scripts/xray/` and `SOURCE-Xray` for reproducibility details.
 
 Offline mode is never auto-detected. It requires an explicit `--offline`, a bundle whose tar was
 verified against the release `checksums.txt` before extraction, and a complete internal
@@ -120,26 +151,46 @@ unit match the requested installation; malformed or conflicting records abort be
 For a pre-ownership upgrade, a legacy CoreDir marker can claim the historical default binary only
 when both requested legacy unit files contain the exact ExecStart bindings for that CoreDir and
 binary. A copied or stale marker by itself is insufficient.
-The installer keeps per-file backups and rolls those files back after download, validation, or file
+Under the installation, host and state locks, a pending runtime transaction
+or a dangling receipt path prevents any file replacement, including when
+manager initialization is skipped. A managed Xray replacement retains group
+execute access only after verifying matching root-owned 0750 metadata and
+installation ownership. If rollback fails, protect the transaction directory
+and its targets.tsv before reboot. The default /run mount is volatile.
+The installer keeps per-file backups and attempts rollback after download, validation, or file
 replacement failures. Once all required files are ready, it commits that file transaction before
 manager initialization. An initialization failure therefore retains the validated binaries and data
 instead of leaving partially created systemd units pointing at rolled-back or missing dependencies.
 Package-manager changes and manager/systemd side effects are outside the file transaction; retry
 initialization with `proxyscene install --skip-node` after correcting the reported cause.
 
-Source builds use Go 1.27.1 or newer. The default version is checked against repository-reviewed
+Before upgrading, back up the core directory and managed user configuration. Complete any
+pending transaction with the installed version's `proxyscene recover`. Switch active scenes away
+from unsupported plaintext VLESS or Trojan endpoints and VMess links with duplicate JSON keys.
+The new core must be able to read the previous configuration for recovery when replacing
+a running process with changed settings.
+
+The manager requires Go 1.27.5 or newer. Reproducing Xray requires exactly Go 1.27.5. The default version is checked against repository-reviewed
 SHA256 values and exact sizes for linux/386, amd64, arm64, and armv6l. Go does not provide dependable
 per-archive `.sha256` URLs. Any non-default `GO_VERSION` therefore requires an explicit
-`GO_TARBALL_SHA256` and otherwise fails closed. Downloads, backups, the module cache, build cache,
-and GOPATH stay below the root-only `/run/proxyscene-install-tmp/transaction.*` directory. Because
-`/run` is commonly mounted `noexec`, a downloaded executable Go toolchain is instead extracted into
-a hidden root-only directory directly below the validated CoreDir, whose filesystem must also run
-the managed Xray binary. Both temporary locations are removed at commit or rollback; the fixed empty
-transaction root is retained for reuse, and the installer never replaces `/usr/local/go`.
+`GO_TARBALL_SHA256` and otherwise fails closed. Downloads and backups stay below the root-only
+`/run/proxyscene-install-tmp/transaction.*` directory. Temporary Go tools,
+module and build caches and GOPATH use a private directory under the validated
+CoreDir, which can execute Xray. Successful commit or rollback removes the
+temporary files. The installer leaves the system Go installation intact.
 
 The installer accepts no positional node or subscription URL. It always initializes with
 `install --skip-node`; enter secrets afterward through the interactive installer or the
 `node add/import --stdin` commands so they do not appear in process arguments.
+
+## Recovery data and local privacy
+
+Journal files, backups, temporary user files and quarantine files can contain
+credentials. Keep them private. A transition with no trustworthy proof of
+file identity requires manual inspection. Recovery preserves the evidence in
+that case. New transition records redact the configured probe URL, including
+when recording progress on an older transaction. Do not put subscription
+links in command arguments. Use `subscription replace <id> --stdin` for rotation.
 
 ## Runtime Ownership Boundaries
 

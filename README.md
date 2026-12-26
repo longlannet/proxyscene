@@ -36,8 +36,10 @@
 proxyscene/
 ├── .github/
 │   └── workflows/
-│       ├── ci.yml          # 格式/测试/vet/shellcheck
-│       └── release.yml     # main 手动发布多架构 + SHA256 + immutable Release
+│       ├── ci.yml              # PR 和 main 检查、amd64 试构建
+│       ├── release.yml         # 从 main 手动发起正式发布
+│       ├── mirror-publish.yml  # 两个入口共用的镜像发布流程
+│       └── mirror-release.yml  # 手动同步已发布的 tag
 ├── .gitignore
 ├── LICENSE
 ├── LICENSE-GPL-3.0             # Xray GPL 依赖所需的完整 GPL-3.0 文本
@@ -50,13 +52,19 @@ proxyscene/
 ├── go.sum
 ├── install.sh
 ├── README.md
+├── docs/
+│   ├── mirror-publishing.md
+│   └── releases/
 ├── scripts/
+│   ├── bootstrap-install.sh     # 镜像根路径 install.sh
 │   ├── build-bundle.sh
 │   ├── build-xray-source-archive.sh
 │   ├── generate-xray-third-party-licenses.sh
 │   ├── install-test.sh
+│   ├── release_preflight.py     # 核对稳定版本身份及新版本顺序
 │   ├── systemd-integration-test.sh
-│   └── verify-release-artifacts.sh
+│   ├── verify-release-artifacts.sh
+│   └── xray/                    # 配套核心的构建脚本与依赖版本
 ├── cmd/
 │   └── proxyscene/
 │       └── main.go
@@ -76,6 +84,9 @@ proxyscene/
         ├── telegram_journal.go
         ├── telegram_runtime.go
         ├── types.go
+        ├── update.go
+        ├── update_bundle.go
+        ├── update_release.go
         ├── user_identity.go
         ├── util.go
         └── xray.go
@@ -89,7 +100,7 @@ proxyscene/
 - `flock`（通常由 `util-linux` 提供）。安装器必须先取得全局锁，不能等开始改包以后再自动安装它。
 - 联机安装需要可访问 HTTPS，并需要可用的软件包管理器之一：apt、dnf、yum、apk、zypper。
 - 离线 bundle 安装不需要网络或 Go，但目标机仍需具备 Bash、`flock` 和基础校验/归档工具。
-- Go 1.27.1 或更高版本**仅在源码编译时需要**（默认走预编译二进制，目标机无需 Go）。若需源码编译且系统没有可用 Go，安装脚本会自动准备。
+- **源码编译**需要 Go。管理器最低为 1.27.5，复现配套 Xray 使用精确的 Go 1.27.5。安装脚本可临时准备工具链。小内存机器建议使用预编译整合包，目标机无需 Go。
 
 ## 快速开始
 
@@ -117,7 +128,7 @@ bash "$bootstrap_dir/install.sh"
 '
 ```
 
-脚本完整下载成功后才执行，保留终端输入。需要固定版本时，将最后的执行行改为 `bash "$bootstrap_dir/install.sh" --version v0.11.0`。入口先读取一次镜像 `latest.json`，再固定 tag 并验证 `metadata/<tag>.json`、`checksums.txt` 和当前架构 bundle，最后调用包内安装器；不会访问 GitHub、跟随镜像重定向、混用不同版本或自动降级。首次安装和已有程序替换都在安装锁内复核前态。
+脚本完整下载成功后才执行，保留终端输入。需要固定版本时，在最后的执行行加上 `--version <release-tag>`，替换为已同步且不低于当前安装版本的稳定 tag。此入口支持 v0.11.0 及以上版本。入口先读取一次镜像 `latest.json`，再固定 tag 并验证 `metadata/<tag>.json`、`checksums.txt` 和当前架构 bundle，最后调用包内安装器；不会访问 GitHub、跟随镜像重定向、混用不同版本或自动降级。首次安装和已有程序替换都在安装锁内复核前态。
 
 这一便捷入口明确信任 `dl.ll.cd` 的 HTTPS、服务器及受控发布流程。SHA256 检查文件完整性，不提供独立发布者签名；首次下载的引导脚本本身也依赖镜像站信任。GitHub 的构建、测试和发布身份检查在发布服务器端完成。GitHub 已发布、镜像尚未完成同步时，入口仍选择镜像已完成发布的版本。缺少依赖时按提示使用系统包管理器准备；安装程序资产仅从镜像获取。
 
@@ -160,7 +171,7 @@ BOOTSTRAP
 ```
 <!-- /bootstrap:offline-download -->
 
-这个手动流程使用 `latest.json` 作为版本发现入口；它包含 `version`、`tag`、`base_url`、`commit`、`release_id` 和 `published_at`，不能替代 GitHub 身份与 checksum 验证。确认版本后仍在上面的命令中填写明确 tag；固定根入口 `install.sh` 使用上文说明的镜像信任方式，和本节 GitHub 手动核验方式分别使用。如果 GitHub API 或该 tag 的 canonical checksum 不可访问，本流程会终止，不能仅凭镜像完成认证。可在能访问 GitHub 的机器上完成下载验证，再安全传输整个 staging 目录用于离线安装。
+可从镜像 `latest.json` 查看已完成同步的版本。上述手动命令只接受明确的 tag，使用 GitHub 核验 Release 身份和 checksum。如果 GitHub API 或该 tag 的 canonical checksum 不可访问，本流程会终止，不能仅凭镜像完成认证。可在能访问 GitHub 的机器上完成下载验证，再安全传输整个 staging 目录用于离线安装。
 
 将整个 staging 目录传到目标机的 `/root` 下，保留 root 所有权、目录 `0700` 和文件 `0600` 权限，或在同一台机器继续。把下段的版本、架构和 `<staging-directory>` 替换为实际值。下段会重新核对 Release 身份和归档 SHA256，通过后才解压执行；不依赖上一次 shell 的校验结果。
 
@@ -197,11 +208,13 @@ BOOTSTRAP
 <!-- /bootstrap:offline-install -->
 
 bundle 内含 `install.sh`、管理程序、固定版本 Xray、项目及第三方许可证、Xray 对应
-源码说明和 `bundle-manifest.sha256`。安装器会在复制前复核 manifest；同目录存在二进制不会让普通联机安装自动切换到离线模式。完整的 Xray 及其链接模块对应源码另作为同一 Release 的 `xray_source_v26.9.9.tar.gz` 资产发布，并由同一 `checksums.txt` 约束。
+源码说明和 `bundle-manifest.sha256`。安装器会在复制前复核 manifest；同目录存在二进制不会让普通联机安装自动切换到离线模式。完整的 Xray 及其链接模块对应源码另作为同一 Release 的 `xray_source_v26.11.9.tar.gz` 资产发布，并由同一 `checksums.txt` 约束。
 
-当前固定 Xray 为官方 `v26.9.9`（上游标记为预发布版），以获得更新的 Go 工具链和依赖；构建流程固定其提交、四架构归档 SHA256 和对应源码，并检查配置兼容性与已知漏洞。
+**安装器应与目标版本匹配。** 安装历史版本时使用该版本随包提供的 `install.sh`。当前源码若还没有对应的正式 Release，请选择源码构建或本地构建的完整整合包。
 
-升级兼容性：固定核心移除了 Shadowsocks `none/plain`，且未使用 VLESS Encryption 的 VLESS、Trojan 明文传输仅允许上游内建的私有/保留地址与本地域名。新导入和启用会明确拒绝不兼容节点；旧节点记录仍可读取、删除和替换。若当前正在使用上述模式，请在升级前切换到 TLS/REALITY 或支持的 AEAD 节点。
+配套核心 `v26.11.9-proxyscene.1` 使用 [Xray v26.11.9 源码](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 和更新的 DTLS、压缩及网络依赖构建。它同时支持旧版嵌套出站配置与新版扁平配置，方便在已有场景运行时升级和恢复。构建使用 Go 1.27.5，固定各架构 ELF 的 SHA256，并核对源码、所有链接模块及已知漏洞。复现步骤见 [SOURCE-Xray](SOURCE-Xray)。
+
+升级兼容性：固定核心移除了 Shadowsocks `none/plain`，且未使用 VLESS Encryption 的 VLESS、Trojan 明文传输仅允许私网、环回、链路本地单播地址与核心允许的本地域名。新导入和启用会明确拒绝不兼容节点；旧节点记录仍可读取、删除和替换。若正在使用上述模式，请在升级前用旧版管理器切换到兼容节点。旧版已保存的 VMess 链接若含重复 JSON 字段，也需在启用前更换。
 
 ### 手动方式二：固定 Release 联机安装（需要 GitHub）
 
@@ -234,7 +247,7 @@ BOOTSTRAP
 ```
 <!-- /bootstrap:online -->
 
-从 `v0.8.0` 起，安装器内部也可使用 `latest`；它会先通过 GitHub API 把 `latest` 解析为明确 tag，随后只从该 tag 下载。上面的 bootstrap 仍要求显式版本，便于人工确认目标。联机安装使用自定义管理程序镜像时，必须设置明确 `PROXYSCENE_VERSION`，并让 `PROXYSCENE_BASE_URL` 直接指向该 tag 的资产目录，例如 `https://dl.ll.cd/proxyscene/v0.9.2`（须已镜像该版本）。该变量只改变管理程序归档来源；`checksums.txt` 始终来自 `PROXYSCENE_REPO` 对应固定 tag 的 GitHub Release，Xray 仍走安装器原有下载路径。需要同时从镜像取得管理程序与 Xray 时，使用方式一的完整 bundle。
+从 `v0.8.0` 起，安装器内部也可使用 `latest`；它会先通过 GitHub API 把 `latest` 解析为明确 tag，随后只从该 tag 下载。上面的 bootstrap 仍要求显式版本，便于人工确认目标。联机安装使用自定义管理程序镜像时，必须设置明确 `PROXYSCENE_VERSION`，并让 `PROXYSCENE_BASE_URL` 直接指向该 tag 的资产目录，例如 `https://dl.ll.cd/proxyscene/<release-tag>`，其中 tag 必须已经同步，并与安装器匹配。默认从这个目录取得管理器和配套 Xray 的完整整合包。`checksums.txt` 始终来自 `PROXYSCENE_REPO` 对应固定 tag 的 GitHub Release。
 
 ### 手动方式三：从源码安装
 
@@ -318,16 +331,18 @@ sudo proxyscene status
 
 1. 在任何文件创建前固定 `umask 077`，检查 root、布尔/路径/URL 参数，并取得 `/run/proxyscene-install.lock`；进入文件事务前再取得 `/run/proxyscene-host-ownership.lock`。已有 CoreDir 时安装器继续取得 `.state.lock`，并把三把已持有的 flock FD 交给新管理程序校验、复用；fresh CoreDir 不会被安装器提前放入锁文件，而是交接 install/host 两把外层锁，由 manager 在验证新目录 marker 后创建并取得 state lock。整个过程保持 `install -> host -> state` 顺序，直到初始化完成才逆序释放，因此旧版（只认识 state lock）和新版命令都不能插入文件替换与初始化之间。
 2. 安装缺少的基础依赖：curl、ca-certificates、tar、unzip、coreutils、jq。
-3. 从固定版本下载 Xray，用仓库内按架构固定的 SHA256 校验，再暂存到核心目录。
+3. 取得所有锁后检查 `runtime-transition.json`，发现未完成事务或同名符号链接就终止。用原管理程序运行 `sudo proxyscene recover`，确认恢复后再升级。跳过初始化也会执行此检查。
 4. 安装管理程序 `proxyscene` 到 `PROXYSCENE_SWITCH_BIN`（默认 `/usr/local/bin/proxyscene`）：
-   - 默认先通过 GitHub REST 元数据确认 tag 精确匹配且 `immutable=true`，再下载对应架构的预编译归档（`proxyscene_linux_<arch>.tar.gz`）。归档可来自自定义镜像，但 SHA256 必须取自同一明确 tag 的 GitHub Release `checksums.txt`。目标机无需 Go。
+   - 默认先通过 GitHub REST 元数据确认 tag 精确匹配且 `immutable=true`，再下载对应架构的 `proxyscene_bundle_linux_<arch>.tar.gz`，复核内部文件清单和配套核心的固定摘要。保留已有核心或明确指定自定义 ZIP 时单独下载 `proxyscene_linux_<arch>.tar.gz`。归档可来自自定义镜像，但 SHA256 必须取自同一明确 tag 的 GitHub Release `checksums.txt`。目标机无需 Go。
    - 联机 Release 下载、元数据或 checksum 校验失败时立即终止，不会隐式改变信任来源。源码编译只在显式设置 `PROXYSCENE_BUILD_FROM_SOURCE=1` 时启用，并且只允许从当前 `install.sh` 所在、含 `go.mod` 的可信 checkout 编译。
 5. 调用 `proxyscene install --skip-node` 初始化状态目录和 systemd 服务。
 
 > 离线安装（见上文「方式一」）只在显式给出 `--offline` 时启用。安装器会先校验完整内部 manifest 和所有 ELF 架构，再进行文件替换；同目录存在二进制不会触发自动离线模式。
 > 运行 `proxyscene version` 可查看已安装的版本与 commit（预编译二进制会在构建时注入 git tag 与 commit）。
 
-安装器对本次管理程序、Xray、许可证、源码说明和版本标记文件的替换保留逐文件备份；下载、校验或文件替换失败时会尝试恢复。文件全部就绪后，安装器先提交这些依赖，再调用管理程序初始化：若初始化在写入用户、systemd unit、状态或配置后失败，已验证文件会保留，避免 unit 指向被回滚或不存在的二进制，并提示修复原因后执行 `sudo proxyscene install --skip-node` 重试；若提示存在未完成运行事务，须先按下文执行 `sudo proxyscene recover`。软件包管理器、管理服务的初始账号和 unit 创建不属于安装器文件事务；已经进入运行事务的变更由管理程序自己的恢复记录处理。下载、备份、模块缓存、构建缓存和 GOPATH 位于 root-only 的 `/run/proxyscene-install-tmp/transaction.*`，提交或回滚时删除；因为 `/run` 通常挂载为 `noexec`，源码编译临时下载的可执行 Go 工具链会放在已验证 CoreDir 内的隐藏临时目录，并在提交或回滚时删除。安装器不会替换 `/usr/local/go`，固定的空事务根目录会保留供后续安装复用。
+安装器对本次管理程序、Xray、许可证、源码说明和版本标记文件的替换保留逐文件备份；下载、校验或文件替换失败时会尝试恢复。文件全部就绪后，安装器先提交这些依赖，再调用管理程序初始化：若初始化在写入用户、systemd unit、状态或配置后失败，已验证文件会保留，避免 unit 指向被回滚或不存在的二进制，并提示修复原因后执行 `sudo proxyscene install --skip-node` 重试；若提示存在未完成运行事务，须先按下文执行 `sudo proxyscene recover`。软件包管理器、管理服务的初始账号和 unit 创建不属于安装器文件事务；已经进入运行事务的变更由管理程序自己的恢复记录处理。下载及备份位于 root-only 的 `/run/proxyscene-install-tmp/transaction.*`。开始替换前会估算已有文件的备份空间，下载和解包还需要额外空间。源码编译时，临时工具链和构建缓存放在已验证 CoreDir 的私有子目录中。成功提交或回滚后清理临时文件。
+
+**回滚未完成时，先保存证据再重启。** 安装器会报告保留下来的私有目录。`targets.tsv` 每行依次为备份序号、原文件是否存在、目标路径。原文件存在时，对应的 `backup-N` 保存旧内容。请将整个目录安全复制到仅 root 可读的持久存储上，核对当前文件和服务状态后再处理。`/run` 通常在重启后清空。
 
 安装器已经独立提交新 Xray 后，管理程序会单独验证仍在运行的旧进程，并在切换前检查新版能否读取补偿所需的旧配置。运行事务失败时恢复旧配置，必要时由已安装的新版 Xray 重新加载；这一恢复不回退安装器已提交的 Xray 版本。
 
@@ -385,6 +400,8 @@ sudo proxyscene install --skip-node
 此命令初始化或修复 systemd 服务和运行配置，不下载新版程序。升级程序使用下面的 `update` 命令或主菜单中的「程序更新」。
 
 ### 检查更新与升级程序
+
+升级前先运行 `sudo proxyscene status` 并备份核心目录及受管用户配置。发现未完成的运行事务时，先用原版本执行 `sudo proxyscene recover`。升级到 [v0.13.0](docs/releases/v0.13.0.md) 前还要先切换不兼容的活动节点。新版文件会在服务初始化前提交，初始化失败时仍会保留。
 
 ```bash
 proxyscene update --check                    # 只读检查，显示当前版本、最新正式版本和更新说明
@@ -463,7 +480,7 @@ sudo proxyscene node
 
 节点测试为每个节点启动独立的临时 Xray 实例，通过该节点实际请求 HTTPS，检查认证、TLS 和转发是否成功。延迟只计算代理请求阶段，包含握手及目标响应时间，不包含临时核心启动时间；不测带宽。「按代理请求延迟选用」会先测试，再展示候选节点和影响范围，确认后才切换。测试过程不切换正在使用的节点或重启主服务。
 
-每批最多同时测试 3 个节点，总预算为 2 分钟；单个临时核心启动最多 5 秒，代理请求最多 10 秒。只有证书校验通过、HTTP 2xx 且完整响应不超过 64 KiB 的请求才算成功，不跟随重定向。自定义 `PROXYSCENE_TEST_URL` 时请选择返回较小内容的 HTTPS 检测地址。取消操作或耗尽总预算后不保存本次结果、不切换节点；正常结束、超时或收到中断/终止信号后会回收临时进程与配置。
+默认同时测试 3 个节点。小服务器可用 `sudo PROXYSCENE_PROBE_CONCURRENCY=1 proxyscene node test` 降低内存占用，允许值为 1、2 或 3。每批总预算为 2 分钟，单个临时核心启动最多 5 秒，代理请求最多 10 秒。只有证书校验通过、HTTP 2xx 且完整响应不超过 64 KiB 的请求才算成功，不跟随重定向。自定义 `PROXYSCENE_TEST_URL` 时请选择返回较小内容的 HTTPS 检测地址。取消操作或耗尽总预算后不保存本次结果、不切换节点；正常结束、超时或收到中断/终止信号后会回收临时进程与配置。
 
 查看节点列表：
 
@@ -476,6 +493,8 @@ sudo proxyscene node list
 ```bash
 sudo proxyscene node add --stdin '备注名'
 ```
+
+已有节点时，命令行添加仅保存新节点，首个节点仍自动成为默认节点。如果明确希望切换所有跟随默认节点的场景，可用 `sudo proxyscene node add --stdin --set-default '备注名'`。以 `--` 开头的备注可放在单独的 `--` 后面。
 
 导入订阅：
 
@@ -532,7 +551,13 @@ sudo proxyscene subscription                 # 打开订阅菜单
 sudo proxyscene subscription list            # 查看订阅列表
 sudo proxyscene subscription update 1        # 更新列表中的第 1 个订阅
 sudo proxyscene subscription update --all    # 更新全部订阅
+sudo proxyscene subscription replace 1 --stdin  # 输入替换链接并完整刷新
+sudo proxyscene subscription remove 1           # 取消订阅并保留节点
 ```
+
+轮换令牌时，先用 `list` 确认旧来源，再用 `replace` 从标准输入读入新链接。新地址已存在、内容不完整或下载期间状态被修改时，保留原订阅。替换会按照完整更新规则处理提供方已撤回的节点。`remove` 只解除该来源的关联，独占节点转为手动节点，共享节点保留其他来源，默认和场景选择不变。这两项目前只提供命令行入口。旧链接仍可能存在于历史备份中，请向提供方撤销旧令牌。
+
+单个响应上限为 4 MiB，一批下载的累计响应上限为 32 MiB。超过后可分开更新。解析保留合法链接末尾的标点。VMess JSON 出现重复字段时会拒绝导入。
 
 单个订阅也可以用唯一的 ID 前缀或完整 ID 指定。列表展示短 ID 和主机名，不显示带 token 的订阅地址。首次通过 `node import --stdin` 导入会记录节点来源；再次导入同一订阅链接会执行更新。
 
@@ -628,6 +653,8 @@ sudo proxyscene dev off
 程序会备份原始配置，并记录本程序写入过的开发代理地址；如果开启期间调整了开发代理端口，关闭时也会识别并清理这些已记录的 managed 值，尽量避免误删用户手工配置。npm 对无路径代理 URL 自动补出的单个尾 `/` 会按同一受管值处理，其他差异仍视为管理员修改。
 
 为保证 Git 配置能精确恢复，目标用户只能存在一个常规文件形式的 global 配置（`~/.gitconfig` 或 `~/.config/git/config`），且其中不能使用 `include`/`includeIf`；双 global 文件、符号链接/特殊文件或 include 拓扑会在任何写入前失败关闭。每次 Git 修改会持有实际配置文件的 `.lock`，覆盖读取、比较和提交，并保留已经完成的同键新增值。遇到其它 Git 写入者的锁会停止并保留恢复记录，待写入结束后重试。重复 `dev on` 或开机恢复遇到管理员改值、Git 受管值之外的追加值时，会保留配置并拒绝覆盖；请先 `dev off` 完成保守恢复，再 `dev on` 重新采集原值。
+
+恢复 Git 历史代理值时通过私有文件回读校验，避免将旧凭据传入子进程参数。npm 的显式空值与未设置分开记录，缺少原始信息的历史备份无法推断旧值。
 
 修改已有 Git/npm 配置时保留原 UID、GID 和文件权限；新建配置使用 0600。并发更改文件内容或权限会拒绝提交。带显式 ACL 的已有配置暂不接管，以免改变访问范围；遇到提示时请先核对原有权限策略。
 
@@ -819,16 +846,16 @@ prepared/restoring journal 会阻止新事务，不能通过重新发现目标�
 | --- | --- | --- |
 | `PROXYSCENE_VERSION` | 源码副本为 `latest`；Release 资产固定为自身 tag | 目标 immutable Release。显式版本必须是安全的 `v...` tag。 |
 | `PROXYSCENE_REPO` | `longlannet/proxyscene` | 提供 Release 元数据和 `checksums.txt` 的 GitHub 仓库 `owner/name`。 |
-| `PROXYSCENE_BASE_URL` | 空 | 自定义管理程序归档基址（必须是明确 tag 的 HTTPS 目录）。它不会改变 checksum 来源；归档必须与 GitHub Release 完全一致。 |
+| `PROXYSCENE_BASE_URL` | 空 | 指定 tag 的 HTTPS 资产目录。默认下载整合包，自定义或保留 Xray 时仅下载管理程序包。校验清单始终取自该 tag 的 GitHub Release。 |
 | `PROXYSCENE_BUILD_FROM_SOURCE` | `0` | 设为 `1` 时完全跳过 Release 路径，只从当前可信源码 checkout 编译；不会自动启用。 |
 | `--offline`（命令行选项） | - | 显式启用离线 bundle；不会因同目录出现二进制而自动启用。要求 root 拥有且组/其他用户不可写的解压路径和完整 manifest。 |
-| `GO_VERSION` | `1.27.1` | 显式源码编译所需 Go 版本下限。改为其他版本时必须同时显式设置 `GO_TARBALL_SHA256`，否则 fail closed。 |
-| `GO_TARBALL_SHA256` | 空 | Go 安装包 SHA256。默认 Go 1.27.1 留空时使用仓库内审阅的 linux/386、amd64、arm64、armv6l 固定 SHA256 和精确大小；Go 官方不提供可依赖的逐归档 `.sha256` URL。 |
+| `GO_VERSION` | `1.27.5` | 编译配套核心需要精确版本。只编译管理器时可选择更高版本，需要同时设置 `GO_TARBALL_SHA256`。 |
+| `GO_TARBALL_SHA256` | 空 | Go 安装包 SHA256。默认 Go 1.27.5 留空时使用仓库内审阅的 linux/386、amd64、arm64、armv6l 固定 SHA256 和精确大小；Go 官方不提供可依赖的逐归档 `.sha256` URL。 |
 | `SKIP_GO_INSTALL` | `0` | 设为 `1` 时只使用 PATH 中已有且版本合格的 Go。 |
 | `FORCE_GO_INSTALL` | `0` | 设为 `1` 时强制在 CoreDir 的 root-only 隐藏临时目录准备指定 Go；提交或回滚时删除，不会替换系统 Go。 |
 | `PROXYSCENE_MANAGER_DIR` | `/opt/proxyscene` | 管理器核心目录；必须位于 `/opt`、`/var/lib` 或 `/var/opt` 下的专用目录，不能指向系统目录或用户家目录。 |
 | `PROXYSCENE_SWITCH_BIN` | `/usr/local/bin/proxyscene` | 管理程序绝对安装路径；父目录必须可信，basename 必须是 `proxyscene`。 |
-| `XRAY_RELEASE_BASE` | 固定 Xray v26.9.9 GitHub Release | 当前固定版本的 HTTPS 归档基址。自定义基址仍必须提供与仓库内置架构 SHA256 一致的字节。 |
+| `XRAY_RELEASE_BASE` | 空 | 整合包的 HTTPS 镜像目录，需要指定 `PROXYSCENE_VERSION`，优先于 `PROXYSCENE_BASE_URL`。旧式上游 Xray ZIP 镜像需改用下面的自定义 ZIP 选项。 |
 | `XRAY_ZIP_URL` | 空 | 自定义当前架构 Xray zip HTTPS URL；必须同时设置 `XRAY_ZIP_SHA256`。 |
 | `XRAY_ZIP_SHA256` | 空 | 自定义 Xray zip 的明确 SHA256；格式或内容不匹配即终止。 |
 | `SKIP_XRAY_INSTALL` | `0` | 设为 `1` 时仅保留现有 root 所有、组/其他用户不可写、非符号链接且架构匹配的 ELF。 |
@@ -843,12 +870,14 @@ sudo SKIP_MANAGER_INIT=1 bash ./install.sh
 sudo PROXYSCENE_VERSION=v1.0.0 \
   PROXYSCENE_BASE_URL=https://mirror.example/proxyscene/v1.0.0 \
   bash ./install.sh
-sudo XRAY_RELEASE_BASE=https://mirror.example/xray/v26.9.9 bash ./install.sh
+sudo PROXYSCENE_VERSION=v1.0.0 XRAY_RELEASE_BASE=https://mirror.example/proxyscene/v1.0.0 bash ./install.sh
 ```
 
-安装脚本会拒绝把核心目录设置为 `/etc`、`/usr`、`/home`、`/root`、`/tmp` 等敏感系统路径。入口和每个锁创建函数都会重申 `umask 077`，新目录还使用显式 `mkdir -m 0700`，因此即使调用者原先使用宽松 umask，也不会出现可由普通用户抢先写入的新目录或锁文件窗口。已有非空目录必须带可识别的 `.managed-by-proxyscene` 标记，且所有已有路径祖先必须属于 root、不可由组或其他用户写入、不能是符号链接。安装器把 `installation-ownership.json` 与已验证的管理程序放在同一文件事务中提交或回滚，即使显式 `SKIP_MANAGER_INIT=1` 也会绑定核心目录、管理程序路径和两个 systemd unit locator；后续状态读写、安装和卸载必须与该记录一致。若固定的 `/etc/proxyscene-host-ownership.json` 已存在，安装器会在任何目标文件替换前要求它是 root 所有、`0600`、非符号链接、只有一个严格 JSON 值，并与这四个 locator 精确匹配；损坏或冲突一律 fail closed。
+安装脚本会拒绝把核心目录设置为 `/etc`、`/usr`、`/home`、`/root`、`/tmp` 等敏感系统路径。入口和每个锁创建函数都会重申 `umask 077`，新目录还使用显式 `mkdir -m 0700`，因此即使调用者原先使用宽松 umask，也不会出现可由普通用户抢先写入的新目录或锁文件窗口。除首次安装失败仅留合法空状态锁的情况，已有非空目录必须带可识别的 `.managed-by-proxyscene` 标记，且所有已有路径祖先必须属于 root、不可由组或其他用户写入、不能是符号链接。安装器把 `installation-ownership.json` 与已验证的管理程序放在同一文件事务中提交或回滚，即使显式 `SKIP_MANAGER_INIT=1` 也会绑定核心目录、管理程序路径和两个 systemd unit locator；后续状态读写、安装和卸载必须与该记录一致。若固定的 `/etc/proxyscene-host-ownership.json` 已存在，安装器会在任何目标文件替换前要求它是 root 所有、`0600`、非符号链接、只有一个严格 JSON 值，并与这四个 locator 精确匹配；损坏或冲突一律 fail closed。
 
-已存在的管理程序只在 ownership 可证明时才可替换：新版安装和自定义路径要求精确匹配四个 locator 的 `installation-ownership.json`；为兼容旧版，历史默认路径 `/usr/local/bin/proxyscene` 还可由核心目录 marker 加上精确匹配该 CoreDir/二进制的旧主 unit 与恢复 unit 共同证明。marker 单独存在不能认领默认二进制，也不能认领任意自定义路径。两个 unit 名称必须位于 `proxyscene`、`proxyscene-*` 或 `proxyscene@*` 命名空间，已有 unit 还必须含 proxyscene ownership marker。Xray 默认从官方固定版本下载，并直接使用仓库审阅过的四架构 SHA256，不信任下载归档旁边的 checksum。源码编译的下载、备份和缓存位于固定 `/run` 事务目录；可执行 Go 工具链单独位于 CoreDir 隐藏临时目录，以兼容 `noexec` 的 `/run`，两者结束时都会删除。
+已存在的管理程序只在 ownership 可证明时才可替换：新版安装和自定义路径要求精确匹配四个 locator 的 `installation-ownership.json`；为兼容旧版，历史默认路径 `/usr/local/bin/proxyscene` 还可由核心目录 marker 加上精确匹配该 CoreDir/二进制的旧主 unit 与恢复 unit 共同证明。marker 单独存在不能认领默认二进制，也不能认领任意自定义路径。两个 unit 名称必须位于 `proxyscene`、`proxyscene-*` 或 `proxyscene@*` 命名空间，已有 unit 还必须含 proxyscene ownership marker。
+
+联机安装默认从 proxyscene 的版本化整合包取得配套 Xray。源码安装按 `scripts/xray/` 中的固定依赖构建。两条路径都按当前架构复核 Xray 可执行文件的 SHA256。归档下载及文件备份使用 `/run` 下的安装事务目录，源码构建所需的临时 Go 工具链、GOPATH、模块和编译缓存使用 CoreDir 内的私有目录，以兼容挂载为 `noexec` 的 `/run`。
 
 ### 运行期变量
 
@@ -871,6 +900,7 @@ sudo XRAY_RELEASE_BASE=https://mirror.example/xray/v26.9.9 bash ./install.sh
 | `PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION` | `0` | 默认拒绝明文 HTTP 订阅；确需导入 HTTP 订阅时设为 `1`，程序会打印风险警告。 |
 | `PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION` | `0` | 默认拒绝订阅链接解析到环回/私网/链路本地/CGNAT 等非公网地址（含重定向跳转），以防 SSRF；订阅托管在内网时设为 `1`。 |
 | `PROXYSCENE_ALLOW_PUBLIC_BIND` | `0` | 代理监听地址默认只允许环回。本地 HTTP/SOCKS 入站无认证，绑定 `0.0.0.0` 或公网 IP 会形成开放代理；确需对外监听时设为 `1`。 |
+| `PROXYSCENE_PROBE_CONCURRENCY` | `3` | 本次测速最多同时启动的临时核心数。允许填写 `1`、`2`、`3`。 |
 | `PROXYSCENE_TEST_URL` | `https://www.google.com/generate_204` | 节点测试、自动择优及 `proxyscene test` 请求的目标地址。节点测试要求 HTTPS，禁止链接凭据；可改为在你的网络环境下更可达的目标。全局代理测试保留 HTTP(S) 兼容。 |
 
 监听地址、端口、Xray 服务用户、开发目标用户、Telegram 目标、OpenClaw 接管开关和公开监听开关会在成功的运行变更中写入 `state.json`；编辑节点备注、测速结果以及更新订阅时保留原运行参数；订阅替换若改变正在使用的连接，只同步相应的节点配置。后续普通命令会先读取这些值，再应用本次显式提供且有效的环境覆盖；`boot-restore` 和卸载只使用已提交的持久化值。定位目录/二进制/unit 名称仍由 restore unit 保存，订阅安全开关和测试 URL 不持久化。
@@ -896,7 +926,7 @@ sudo PROXYSCENE_TG_SERVICES='user:alice:hermes-gateway-coder' proxyscene tg on
 | 路径 | 说明 |
 | --- | --- |
 | `/opt/proxyscene/xray` | Xray 可执行文件。 |
-| `/opt/proxyscene/xray-version.txt` | 官方固定源记录版本；自定义归档记录 `custom-sha256:<归档摘要>`；保留现有二进制记录 `existing-sha256:<二进制摘要>`。 |
+| `/opt/proxyscene/xray-version.txt` | 项目重建的配套核心记录 `v26.11.9-proxyscene.1`；自定义归档记录 `custom-sha256:<归档摘要>`；保留现有二进制记录 `existing-sha256:<二进制摘要>`。 |
 | `/opt/proxyscene/LICENSE-Xray` | Xray-core 的 MPL-2.0 许可证。 |
 | `/opt/proxyscene/SOURCE-Xray` | 固定 Xray ELF 的版本、提交和同一 Release 对应源码归档说明。 |
 | `/opt/proxyscene/THIRD_PARTY_LICENSES-Xray` | 固定 Xray ELF 实际链接模块的版本、module sum、许可证和 NOTICE。 |
@@ -912,8 +942,12 @@ sudo PROXYSCENE_TG_SERVICES='user:alice:hermes-gateway-coder' proxyscene tg on
 | `/opt/proxyscene/openclaw-proxy-journal.json` | OpenClaw 配置接管的 root-only ownership journal；另有 `.bak` 和 `.lock`。 |
 | `/etc/proxyscene-host-ownership.json` | 绑定当前唯一可操作主机共享代理资源的 CoreDir、二进制和 unit locator；完整卸载后删除。 |
 | `/run/proxyscene-install.lock` | 安装器和新版状态事务的最外层互斥锁。 |
-| `/run/proxyscene-install-tmp/` | root-only 固定事务根；每次的 `transaction.*` 在提交或回滚时删除，空根目录保留复用。 |
+| `/run/proxyscene-install-tmp/` | root-only 固定事务根；提交或成功回滚后删除对应事务目录。回滚未完成时保留备份及目标清单。 |
 | `/run/proxyscene-host-ownership.lock` | 主机共享资源 ownership 的互斥锁；安装器通过已持有 FD 与新管理程序无窗口交接。 |
+
+状态、代理日志、隔离文件、备份和暂存文件都可能含有凭据，请勿上传或提交。恢复时会核对路径、文件身份、权限和内容。发现外部修改或旧事务证据不足时保留现场。若 `status` 提示尚有未完成事务，优先运行 `sudo proxyscene recover`。主状态损坏或缺失且有未完成事务时，程序拒绝把备份显示为已提交状态。
+
+OpenClaw 配置修改及恢复后的大小都不得超过 8 MiB。超限时保留原文件。目标用户归属不符或带不支持的扩展 ACL 时也会停止写入。
 
 ### 升级与用户身份漂移
 
@@ -1014,23 +1048,34 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ./dist/proxyscene ./cmd/pro
 
 ## 发布 Release
 
-正式发布默认同时包含 GitHub 和 `dl.ll.cd`，依次完成。GitHub 发布不需要签名私钥或签名 Secret；镜像使用本项目专用的 SSH 部署 Secret。首次发布前，仓库管理员必须先在 GitHub Settings 启用 **immutable releases**，并在发起工作流前用具备 Administration 读取权限的账号确认设置仍为 `enabled=true`。GitHub Actions 的 `GITHUB_TOKEN` 没有 Administration 权限，不能可靠读取该仓库设置；工作流会在发布后强制验证 Release 的 `immutable=true`。GitHub 直连安装器和发布端拒绝可变 Release；默认镜像入口的信任边界见上文。
+正式发布包含 GitHub 和 `dl.ll.cd`。**默认安装和更新客户端在镜像切换 `latest.json` 后才能发现新版。** 仅在 GitHub 创建 Release 时，默认客户端仍会看到镜像的上一个版本。
 
-先在目标提交中准备 `docs/releases/vMAJOR.MINOR.PATCH.md`，首行必须是 `# proxyscene vMAJOR.MINOR.PATCH`，写明升级要求、依赖版本和兼容限制。工作流会把这份经过审阅的说明传给发布 job，并在发布后核对公开正文。
+### 发起前
 
-之后从 Actions 页面选择 `Release`、分支选择 `main`，输入 `vMAJOR.MINOR.PATCH`；也可以执行：
+1. 将代码、测试和 `docs/releases/vMAJOR.MINOR.PATCH.md` 一起合入 `main`，确认目标提交的 CI 通过。说明首行须为 `# proxyscene vMAJOR.MINOR.PATCH`，写明升级准备、依赖版本和兼容限制。
+2. 请有 Administration 读取权限的管理员确认 GitHub 的 **immutable releases** 仍为 `enabled=true`。工作流令牌不能可靠地读取这一设置，发布后会再检查公开 Release 的 `immutable` 字段。
+3. 按[镜像发布说明](docs/mirror-publishing.md)配置 `release-mirror` 环境及专用 SSH 凭据，确认仓库变量 `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`。新 tag 必须高于 GitHub 和镜像当前的稳定版本。**不要预建或推送 tag。**
+
+在 Actions 中选择 `Release`、分支 `main`，输入无前导零的稳定版本 `vMAJOR.MINOR.PATCH`。也可以先将 `VERSION` 设为待发布的新 tag，再执行以下命令。
 
 ```bash
-gh workflow run Release --ref main -f version=v0.9.2
+gh workflow run Release --ref main -f version="${VERSION:?请先设置待发布的新版本号}"
 ```
 
-不要预先创建或推送 tag。工作流首先要求仓库变量 `PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`；未配置或停用镜像时，在构建和创建 GitHub Release 前失败。工作流只接受严格的稳定版本，在固定且仍为当前 `main` 的 commit 上运行模块、格式、普通测试、竞态、静态和漏洞检查，两次四架构构建、产物校验，以及 Debian systemd 安装、v0.8.0/v0.9.2 升级和事务故障恢复 canary；v0.7.1 则验证缺少历史运行配置时的安全拒绝。发布 job 是唯一拥有 `contents: write` 的 job：它先确认目标 tag 和 Release 都不存在，再创建 draft、上传全部构建产物，最后发布并标记为 Latest。随后只读 job 会要求 Release 已 immutable 且为 Latest，比较 GitHub SHA256 digest，重新下载全部资产逐字节比较，并校验 `checksums.txt`。
+### 发布与验收
 
-上述 GitHub 发布和只读验证全部成功后，正式 Release 必须调用 `mirror-publish.yml` 完成镜像发布。接收端验证并发布固定版本目录及独立的版本元数据，CI 再匿名下载并逐字节比对全部 11 项资产和元数据，最后原子更新防降级的 `latest.json` 并再次验收。镜像失败时整个发布仍未完成，已发布的 immutable GitHub Release 保留；修复后从 `main` 单独运行 `Mirror release` 并输入相同 tag 重试；该入口也调用相同 worker 和专用 Secret 映射，无需重建或重发 GitHub Release。部署和故障恢复见 [镜像发布说明](docs/mirror-publishing.md)。
+1. **构建前**固定当前 `main` 提交，检查 GitHub Latest 与镜像 `latest.json` 的版本身份一致，并按主、次、补丁版本号依次比较，要求候选版本严格递增。读取失败或两端不一致会阻止新发布。
+2. **构建和演练**覆盖模块、格式、普通测试、竞态、静态分析、漏洞扫描及安装脚本。工作流将 amd64、arm64、386、armv7 各构建两次，逐字节比较两套产物并校验。隔离的 Debian systemd 演练覆盖首次安装、从 v0.8.0、v0.9.2、v0.11.0、v0.12.3 升级、事务故障恢复，以及 v0.7.1 缺少历史运行配置时的安全拒绝。Actions 的 `release-set` 和 `release-notes` 保留 7 天。
+3. **公开前**先在 `release-mirror` 环境中核对 SSH 主机密钥并验证专用部署身份能通过认证，此时不写入镜像。随后再次检查两端 Latest 的身份和候选版本顺序。仅 `publish` 有 `contents: write` 权限，它复核 `main` 未移动、目标 tag 和 Release 不存在，再创建草稿、上传资产和说明，最后公开并设为 Latest。
+4. **公开后**由只读 `verify` 检查稳定版、不可变状态、Latest、tag 指向的提交和公开说明。工作流比对全部 11 项资产的 GitHub SHA256 摘要，逐个下载与本次构建结果逐字节比较，并校验 `checksums.txt`。
+5. **镜像同步**仅在 `verify` 成功后启动。接收端独立从 GitHub 拉取并校验，发布固定版本目录及元数据。工作流匿名下载并验收全部 11 项资产和元数据后，接收端才原子更新 `latest.json`，随后工作流再次验收。可用 `proxyscene update --check` 复核用户默认看到的版本。
 
-如果创建 draft、上传资产或发布期间中断，不要直接盲目重跑完整 workflow。先在 GitHub 核对同名 tag、draft/Release 和资产是否存在；确认残留内容及目标 commit 后，人工删除未发布的残留 draft/tag，或仅重跑尚未执行的只读验证。工作流不会自动删除发布对象。
+### 中断恢复
 
-`checksums.txt` 覆盖 `install.sh`、所有管理程序归档、离线 bundle 和固定 Xray 对应源码归档。SHA256 能发现下载损坏和资产不一致，但不是独立发布者签名：若 GitHub 仓库或控制面在 immutable 发布前已被攻陷，攻击者可以同时替换资产和 checksum。高威胁环境应通过独立可信渠道取得已知 checksum。
+- 草稿创建、上传或公开中断时，先核对同名 tag、草稿、公开状态、目标提交和资产。工作流不会自动删除发布对象。若已公开，保留原 Release，核实原因后重试失败的只读验证。
+- GitHub 验证成功但镜像同步失败时，保留不可变 Release。修复镜像后，从 `main` 手动运行 `Mirror release`，输入同一个 tag。先完成该版本的验收，待两端 Latest 一致后再启动下一次正式发布。详见[镜像故障恢复](docs/mirror-publishing.md#验证与故障恢复)。
+
+`checksums.txt` 覆盖版本化 `install.sh`、四个管理程序包、四个整合包和配套 Xray 源码归档。SHA256 可发现下载损坏和资产不一致。项目没有独立发布者签名，若 GitHub 仓库或控制面在发布前失陷，攻击者可能同时替换资产和校验清单。高威胁环境应通过独立可信渠道取得已知摘要。
 
 ## 故障排查
 
@@ -1103,19 +1148,27 @@ sudo PROXYSCENE_GLOBAL_HTTP_PORT=7898 proxyscene global on
 
 ```bash
 cd /opt/proxyscene/proxyscene
-gofmt -w ./cmd ./internal
+gofmt -l ./cmd ./internal
 go test ./...
 go test -race ./...
 go vet ./...
 go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
-bash -n ./install.sh ./scripts/*.sh
-shellcheck ./install.sh ./scripts/*.sh
-sudo -- bash ./scripts/install-test.sh
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -no-color .github/workflows/*.yml
+for script in install.sh scripts/*.sh scripts/xray/*.sh; do bash -n "$script" || exit 1; done
+shellcheck install.sh scripts/*.sh scripts/xray/*.sh
+sudo -- bash scripts/install-test.sh
+sudo -- bash scripts/bootstrap-test.sh
+sudo -- python3 -I -B scripts/bootstrap-install-test.py
+python3 -B -m unittest discover -s scripts -p '*mirror*test.py' -v
+python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
 ```
 
-`scripts/verify-release-artifacts.sh` 读取 `DIST`、`VERSION`、`COMMIT` 和 `SOURCE_DATE_EPOCH`，可校验指定架构或默认四架构的完整 Release 产物。每个架构的 Xray 还会按固定 ELF SHA256、实际 Go 版本、精确源码提交/module sum 和完整依赖清单进行绑定，再扫描全部实际导入包；受影响的导入包会阻断构建，不设置漏洞忽略名单。官方裁剪符号的二进制扫描报告作为保守模块告警清单保留，不能将未导入包直接视为已证明可达。每个 Release 还包含架构无关的 `xray_source_v26.9.9.tar.gz`：它保存精确 Xray commit 及 ELF 中全部 47 个模块的 Go proxy source zip、go.mod、info、module sum 和独立 SHA256；verifier 会把该清单与 bundle 内实际 Xray ELF 逐项比较。`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2 或 v0.11.0 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
+`scripts/verify-release-artifacts.sh` 读取 `DIST`、`VERSION`、`COMMIT` 和 `SOURCE_DATE_EPOCH`，可校验指定架构或默认四架构的完整 Release 产物。每个架构的 Xray 还会按固定 ELF SHA256、实际 Go 版本、精确源码提交/module sum 和完整依赖清单进行绑定，再扫描全部实际导入包；受影响的导入包会阻断构建，不设置漏洞忽略名单。移除符号后的配套核心二进制扫描报告作为保守模块告警清单保留，不能将未导入包直接视为已证明可达。每个 Release 还包含架构无关的 `xray_source_v26.11.9.tar.gz`：它保存构建脚本、固定的 Go 模块文件，以及 Xray 本身和 45 个链接依赖的源码归档、go.mod、代理元数据、模块校验值和独立 SHA256。校验器会将依赖清单与实际 Xray ELF 逐项比较。
 
-CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。
+`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2、v0.11.0 或 v0.12.3 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
+
+CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0 和 v0.12.3 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。
 
 `scripts/mirror-candidate-integration-test.py` 在一次性 systemd 容器中使用官方 v0.11.0 和候选版本的完整资产，准备本地 TLS 镜像后断开容器外网，验证固定入口首次安装、运行中自更新、完整性检查、防降级及并发拒绝。它只操作本轮临时容器，结束后核对容器与镜像库存；正式发布在公开版本前执行。
 

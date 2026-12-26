@@ -134,7 +134,7 @@ func prepareSubscriptionBody(sub string, body []byte) (preparedSubscription, err
 	if looksLikeClashYAML(text) {
 		return prepareClashSubscription(sub, text, deadline)
 	}
-	urls, tooMany := extractSubscriptionURLsLimited(text, maxSubscriptionNodes)
+	urls, incomplete, tooMany := extractSubscriptionURLsLimited(text, maxSubscriptionNodes)
 	if tooMany {
 		return preparedSubscription{}, fmt.Errorf("订阅节点数超过上限 %d", maxSubscriptionNodes)
 	}
@@ -142,18 +142,18 @@ func prepareSubscriptionBody(sub string, body []byte) (preparedSubscription, err
 		if time.Now().After(deadline) {
 			return preparedSubscription{}, fmt.Errorf("订阅处理超时")
 		}
-		if decoded, err := decodeBase64URL(strings.TrimSpace(string(body))); err == nil {
+		if decoded, err := decodeBase64URL(strings.TrimSpace(text)); err == nil {
 			text = string(decoded)
 			if looksLikeClashYAML(text) {
 				return prepareClashSubscription(sub, text, deadline)
 			}
-			urls, tooMany = extractSubscriptionURLsLimited(text, maxSubscriptionNodes)
+			urls, incomplete, tooMany = extractSubscriptionURLsLimited(text, maxSubscriptionNodes)
 			if tooMany {
 				return preparedSubscription{}, fmt.Errorf("订阅节点数超过上限 %d", maxSubscriptionNodes)
 			}
 		}
 	}
-	prepared := preparedSubscription{URL: sub, Nodes: make([]preparedNode, 0, len(urls)), Incomplete: !slices.Equal(strings.Fields(text), urls)}
+	prepared := preparedSubscription{URL: sub, Nodes: make([]preparedNode, 0, len(urls)), Incomplete: incomplete}
 	for index, raw := range urls {
 		if time.Now().After(deadline) {
 			return preparedSubscription{}, fmt.Errorf("订阅处理超时")
@@ -168,7 +168,13 @@ func prepareSubscriptionBody(sub string, body []byte) (preparedSubscription, err
 			prepared.recordDiagnostic(index+1, protocol, "协议不受支持")
 			continue
 		}
-		node, err := prepareNode(raw)
+		// Both RawURL and parsed fields can reference this substring. Detach
+		// before parsing so a short node cannot retain an entire feed in a batch.
+		if len(raw) > maxNodeURLBytes {
+			prepared.recordDiagnostic(index+1, protocol, "字段长度超过上限")
+			continue
+		}
+		node, err := prepareNode(strings.Clone(raw))
 		if err != nil {
 			prepared.recordDiagnostic(index+1, protocol, subscriptionErrorCategory(err))
 			continue
@@ -190,9 +196,23 @@ var nodeURLPattern = regexp.MustCompile(`(?i)(?:^|[\s'"<>(){}])((?:vless|vmess|t
 // Unknown schemes are counted without printing their arbitrary names. This
 // also keeps a large unsupported feed under the same work and node limits.
 var subscriptionURLPattern = regexp.MustCompile(`(?i)(?:^|[\s'"<>(){}])([a-z][a-z0-9+.-]*://[^\s<>'"]+)`)
+var subscriptionURLField = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://[^\s<>"]+$`)
 
-func extractSubscriptionURLsLimited(s string, limit int) ([]string, bool) {
-	return extractURLsMatchingLimited(subscriptionURLPattern, s, limit)
+func extractSubscriptionURLsLimited(s string, limit int) (urls []string, incomplete, tooMany bool) {
+	// In a URI list, punctuation is part of the URI, including a final period
+	// in a transport path or a closing parenthesis in a provider remark. Only
+	// loose prose extraction uses punctuation heuristics and forbids refresh.
+	for field := range strings.FieldsSeq(s) {
+		if !subscriptionURLField.MatchString(field) {
+			urls, tooMany = extractURLsMatchingLimited(subscriptionURLPattern, s, limit)
+			return urls, true, tooMany
+		}
+		if limit >= 0 && len(urls) == limit {
+			return urls, false, true
+		}
+		urls = append(urls, field)
+	}
+	return urls, false, false
 }
 
 func extractNodeURLsLimited(s string, limit int) ([]string, bool) {

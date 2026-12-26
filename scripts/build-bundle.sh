@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build deterministic proxyscene release archives. Xray is pinned by version and
-# by a repository-reviewed SHA256 for every supported architecture.
+# Build deterministic proxyscene release archives. Xray is built from pinned Go modules.
 set -euo pipefail
 export GOENV=off GOWORK=off GOTOOLCHAIN=local
 umask 022
@@ -14,25 +13,21 @@ VERSION="${VERSION#v}"
 COMMIT="${COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
 DIST="${DIST:-dist}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git show -s --format=%ct HEAD 2>/dev/null || echo 0)}"
-XRAY_VERSION="v26.9.9"
-XRAY_COMMIT="52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120"
-XRAY_RELEASE_BASE="${XRAY_RELEASE_BASE:-https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}}"
-DOWNLOAD_TIMEOUT="${DOWNLOAD_TIMEOUT:-300}"
+XRAY_VERSION="v26.11.9"
+XRAY_COMMIT="676eaf66f8f05d4d558ee7a74b4736623d3feeb9"
 
-XRAY_SHA256_AMD64="1eb9175d0f0a8f8149c9230a7fc5ae66ce332ed20a53155ce61fe62e3f58b7df"
-XRAY_SHA256_ARM64="3e38d72dfc5eb65c91df0e5583e9b6676c32232041da47de6ae73946b526d66c"
-XRAY_SHA256_386="52a825a06d77f6e2d0d72d8d873b1fd277ae503ac9a2aedb112f4f5db0e347e0"
-XRAY_SHA256_ARMV7="5b2a9e2767c0197f7bd41c2db133f91440e845771e621178e0fd2b8520228e5f"
+XRAY_SHA256_AMD64="3316b3ef9d6b91e97f38f0c095350810c2a49a9d645dcd2d7c859e76f155b885"
+XRAY_SHA256_ARM64="14387772202596ba1aa1c815687becd8caf9d1d03bd8bd0d4104099101e9acc0"
+XRAY_SHA256_386="90b9b570bb3ef06aa0b7cfdf38664f7b7a4add0158dd0f37f0f3f1a61a68b58d"
+XRAY_SHA256_ARMV7="b315364b03e2ca2681707bd4a7e7526332dcb2fef799a276398883c469547ba3"
 
 LDFLAGS="-s -w -buildid= -X proxyscene/internal/manager.Version=${VERSION} -X proxyscene/internal/manager.Commit=${COMMIT}"
 
-for tool in go curl unzip tar gzip sha256sum install mktemp git stat jq cmp; do
+for tool in go tar gzip sha256sum install mktemp git stat jq cmp; do
   command -v "$tool" >/dev/null 2>&1 || { echo "缺少必备工具：$tool" >&2; exit 1; }
 done
 [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || { echo "SOURCE_DATE_EPOCH 必须是非负整数" >&2; exit 1; }
-[[ "$DOWNLOAD_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || { echo "DOWNLOAD_TIMEOUT 必须是正整数秒数" >&2; exit 1; }
 [[ "$COMMIT" =~ ^[0-9A-Fa-f]{40}$ || "$COMMIT" == "unknown" ]] || { echo "COMMIT 必须是 40 位 Git 哈希或 unknown" >&2; exit 1; }
-[[ "$XRAY_RELEASE_BASE" == https://* ]] || { echo "XRAY_RELEASE_BASE 必须是 HTTPS 地址" >&2; exit 1; }
 
 mkdir -p "$DIST"
 if find "$DIST" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
@@ -83,37 +78,11 @@ require_mode() {
   }
 }
 
-fetch_xray() {
-  local target="$1" xrayarch="$2" out="$3" expected size expected_size
-  expected="$(xray_sha256 "$target")"
-  case "$target" in
-    amd64) expected_size=21356337 ;;
-    arm64) expected_size=19837074 ;;
-    386) expected_size=20519149 ;;
-    armv7) expected_size=20461728 ;;
-    *) return 1 ;;
-  esac
-  curl -q -fsSL --proto '=https' --proto-redir '=https' \
-    --connect-timeout 15 --max-time "$DOWNLOAD_TIMEOUT" \
-    --retry 3 --retry-delay 2 --max-filesize 104857600 \
-    -o "$out/xray.zip" "${XRAY_RELEASE_BASE}/Xray-linux-${xrayarch}.zip"
-  size="$(stat -c '%s' "$out/xray.zip")"
-  [[ "$size" == "$expected_size" ]] || { echo "Xray 归档与固定官方精确大小不一致" >&2; exit 1; }
-  printf '%s  %s\n' "$expected" "$out/xray.zip" | sha256sum -c -
-  unzip -oq "$out/xray.zip" -d "$out/x"
-  for file in xray LICENSE; do
-    [[ -f "$out/x/$file" && ! -L "$out/x/$file" ]] || {
-      echo "Xray 归档缺少常规文件：$file" >&2
-      exit 1
-    }
-  done
-}
-
 build_one() (
-  local goarch="$1" goarm="$2" name="$3" xrayarch="$4" stage pkg source_asset
+  local goarch="$1" goarm="$2" name="$3" stage pkg source_asset
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' EXIT
-  echo "==> 构建 linux/${name} (GOARCH=${goarch} GOARM=${goarm:-none}, Xray=${xrayarch})"
+  echo "==> 构建 linux/${name} (GOARCH=${goarch} GOARM=${goarm:-none}, Xray=${XRAY_VERSION})"
 
   CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOARM="$goarm" \
     GOENV=off GOFLAGS='' GOTOOLCHAIN=local GOWORK=off \
@@ -143,7 +112,8 @@ build_one() (
   install -m 644 THIRD_PARTY_LICENSES-Xray "$stage/$pkg/THIRD_PARTY_LICENSES-Xray"
   install -m 644 SOURCE-Xray "$stage/$pkg/SOURCE-Xray"
   install -m 644 LICENSE "$stage/$pkg/LICENSE"
-  fetch_xray "$name" "$xrayarch" "$stage"
+  bash "$SCRIPT_DIR/xray/build.sh" "$name" "$stage/x"
+  printf '%s  %s\n' "$(xray_sha256 "$name")" "$stage/x/xray" | sha256sum -c -
   "$SCRIPT_DIR/generate-xray-third-party-licenses.sh" \
     "$stage/x/xray" "$stage/generated-xray-licenses" "$XRAY_VERSION" "$XRAY_COMMIT"
   cmp -- THIRD_PARTY_LICENSES-Xray "$stage/generated-xray-licenses" || {
@@ -157,7 +127,7 @@ build_one() (
   fi
   install -m 755 "$stage/x/xray" "$stage/$pkg/xray"
   install -m 644 "$stage/x/LICENSE" "$stage/$pkg/LICENSE-Xray"
-  printf '%s\n' "$XRAY_VERSION" > "$stage/$pkg/xray-version.txt"
+  printf '%s\n' "$XRAY_VERSION-proxyscene.1" > "$stage/$pkg/xray-version.txt"
   chmod 644 "$stage/$pkg/xray-version.txt"
   (
     cd "$stage/$pkg"
@@ -180,10 +150,10 @@ build_one() (
 
 build_target() {
   case "$1" in
-    amd64) build_one amd64 "" amd64 64 ;;
-    arm64) build_one arm64 "" arm64 arm64-v8a ;;
-    386) build_one 386 "" 386 32 ;;
-    armv7) build_one arm 7 armv7 arm32-v7a ;;
+    amd64) build_one amd64 "" amd64 ;;
+    arm64) build_one arm64 "" arm64 ;;
+    386) build_one 386 "" 386 ;;
+    armv7) build_one arm 7 armv7 ;;
     *) echo "未知 target：$1（可用：amd64 arm64 386 armv7）" >&2; exit 2 ;;
   esac
 }

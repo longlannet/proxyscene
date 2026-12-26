@@ -32,19 +32,19 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Static analysis
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 ./...
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - name: Vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
       - name: Shell syntax
         run: |
-          for script in install.sh scripts/*.sh; do bash -n "$script"; done
+          for script in install.sh scripts/*.sh scripts/xray/*.sh; do bash -n "$script"; done
       - name: ShellCheck
         run: |
           if ! command -v shellcheck >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y shellcheck jq python3
           fi
-          shellcheck install.sh scripts/*.sh
+          shellcheck install.sh scripts/*.sh scripts/xray/*.sh
       - name: Installer pure-function tests
         run: sudo -- bash scripts/install-test.sh
       - name: Documented bootstrap failure-path tests
@@ -53,6 +53,8 @@ jobs:
         run: sudo -- python3 -I -B scripts/bootstrap-install-test.py
       - name: Mirror publication tests
         run: python3 -B -m unittest discover -s scripts -p '*mirror*test.py' -v
+      - name: Release preflight tests
+        run: python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
       - name: Hermes installation permission tests
         run: sudo -- "$(command -v go)" test ./internal/manager -run '^TestHermes(System|Project|UserProject)' -count=1
       - name: Privileged transaction safety tests

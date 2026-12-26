@@ -1,6 +1,5 @@
 """Execute the actual workflow shell blocks with isolated command fixtures."""
 
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,6 +9,7 @@ import unittest
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/mirror-publish.yml"
 RELEASE_WORKFLOW = WORKFLOW.with_name("release.yml")
 DISPATCH_WORKFLOW = WORKFLOW.with_name("mirror-release.yml")
+SSH_STEP = "Check SSH access or synchronize and verify the release"
 
 
 def mapping_block(name, lines, indent):
@@ -60,7 +60,8 @@ class WorkflowTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.calls = self.root / "calls"
-        self.environment = {**os.environ, "RUNNER_TEMP": str(self.root),
+        self.environment = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
+                            "PREFLIGHT": "false", "GH_TOKEN": "fixture-token",
                             "TAG": "v0.9.0", "MIRROR_HOST": "mirror.example",
                             "MIRROR_PORT": "22", "MIRROR_USER": "psmirror",
                             "MIRROR_SSH_KEY": "fixture-private-key", "MIRROR_KNOWN_HOSTS": "fixture-host-pin",
@@ -81,19 +82,60 @@ class WorkflowTests(unittest.TestCase):
 
     def install_stubs(self):
         self.environment["PATH"] = str(self.bin) + ":/usr/bin:/bin"
-        self.stub("ssh-keygen", "exit 0\n")
-        self.stub("gh", 'printf "%s\\n" "$LATEST_TAG"\n')
+        self.stub("ssh-keygen", r'''
+[[ -z "${MIRROR_SSH_KEY+x}${MIRROR_KNOWN_HOSTS+x}${GH_TOKEN+x}" ]]
+case "$1" in
+    -y) [[ "$FAIL_STAGE" != key ]] ;;
+    -F)
+        expected="$MIRROR_HOST"
+        [[ "$MIRROR_PORT" == 22 ]] || expected="[$MIRROR_HOST]:$MIRROR_PORT"
+        [[ "$2" == "$expected" && "$FAIL_STAGE" != pin ]] ;;
+    *) exit 1 ;;
+esac
+''')
+        self.stub("gh", r'''
+[[ "$PREFLIGHT" == false && "$GH_TOKEN" == fixture-token ]]
+printf '%s\n' "$LATEST_TAG"
+''')
         self.stub("ssh", r'''
 command="${!#}"
-printf '%s\n' "$command" >> "$CALLS"
-[[ -z "${MIRROR_SSH_KEY+x}" && -z "${MIRROR_KNOWN_HOSTS+x}" ]]
-for candidate in "$RUNNER_TEMP"/proxyscene-mirror-ssh.*/key; do
-    [[ "$(stat -c '%a' "$candidate")" == 600 ]]
+[[ -z "${MIRROR_SSH_KEY+x}${MIRROR_KNOWN_HOSTS+x}${GH_TOKEN+x}" ]]
+dirs=("$RUNNER_TEMP"/proxyscene-mirror-ssh.*)
+dir=${dirs[0]}
+[[ "$(stat -c '%a' "$dir")" == 700 ]]
+[[ "$(stat -c '%a' "$dir/key")" == 600 && "$(stat -c '%a' "$dir/known_hosts")" == 600 ]]
+for option in '-F /dev/null' "-i $dir/key" "-p $MIRROR_PORT" '-o IdentitiesOnly=yes' '-o IdentityAgent=none' \
+              '-o BatchMode=yes' '-o StrictHostKeyChecking=yes' '-o PreferredAuthentications=publickey' \
+              '-o ForwardAgent=no' '-o ClearAllForwardings=yes' "-o UserKnownHostsFile=$dir/known_hosts" \
+              '-o GlobalKnownHostsFile=/dev/null' '-o UpdateHostKeys=no'; do
+    [[ " $* " == *" $option "* ]] || { echo "missing $option" >&2; exit 1; }
 done
+if [[ "$PREFLIGHT" == true ]]; then
+    [[ "$command" == "$MIRROR_USER@$MIRROR_HOST" && " $* " == *" -S $dir/control "* ]]
+    [[ "$*" != *"$TAG"* && "$*" != *'proxyscene-mirror '* ]]
+    case " $* " in
+        *' -o ControlPersist=30 -M -N -f '*)
+            echo connect >> "$CALLS"
+            [[ "$FAIL_STAGE" != connect ]]
+            /usr/bin/python3 -I -B -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$dir/control" ;;
+        *' -O check '*)
+            echo check >> "$CALLS"
+            [[ -S "$dir/control" && "$FAIL_STAGE" != check ]] ;;
+        *' -O exit '*)
+            echo close >> "$CALLS"
+            [[ -S "$dir/control" ]]
+            rm -- "$dir/control"
+            [[ "$FAIL_STAGE" != close ]] ;;
+        *) exit 1 ;;
+    esac
+    exit 0
+fi
+printf '%s\n' "$command" >> "$CALLS"
 if [[ "$command" == *' sync '* && "$FAIL_STAGE" == sync ]]; then exit 41; fi
 if [[ "$command" == *' promote '* && "$FAIL_STAGE" == promote ]]; then exit 42; fi
 ''')
         self.stub("python3", r'''
+[[ "$PREFLIGHT" == false && "$GH_TOKEN" == fixture-token ]]
 case " $* " in
     *' --stable '*) stage=stable ;;
     *) stage=public ;;
@@ -137,17 +179,31 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
             name: "${{ secrets." + name + " }}"
             for name in ("MIRROR_SSH_KEY", "MIRROR_KNOWN_HOSTS")
         }
-        for workflow in (RELEASE_WORKFLOW, DISPATCH_WORKFLOW):
-            with self.subTest(workflow=workflow.name):
+        for workflow, job in ((RELEASE_WORKFLOW, "mirror-preflight"), (RELEASE_WORKFLOW, "mirror"),
+                              (DISPATCH_WORKFLOW, "mirror")):
+            with self.subTest(workflow=workflow.name, job=job):
                 jobs = mapping_block("jobs", workflow.read_text().splitlines(), 0)
-                mirror = mapping_block("mirror", jobs, 2)
+                mirror = mapping_block(job, jobs, 2)
                 entries = direct_entries(mirror, 4)
                 self.assertEqual(entries["uses"], "./.github/workflows/" + WORKFLOW.name)
                 self.assertNotIn("if", entries)
                 self.assertEqual(direct_entries(mapping_block("secrets", mirror, 4), 6), expected_secrets)
                 self.assertEqual(direct_entries(mapping_block("permissions", mirror, 4), 6), {"contents": "read"})
-                if workflow == RELEASE_WORKFLOW:
+                arguments = direct_entries(mapping_block("with", mirror, 4), 6)
+                if job == "mirror-preflight":
+                    self.assertEqual(arguments, {"tag": "${{ inputs.version }}", "preflight": "true"})
+                    self.assertEqual(entries["needs"], "build")
+                    recheck = direct_entries(mapping_block("release-preflight", jobs, 2), 4)
+                    publish = direct_entries(mapping_block("publish", jobs, 2), 4)
+                    self.assertEqual(recheck["needs"], "mirror-preflight")
+                    self.assertEqual(publish["needs"], "[build, release-preflight]")
+                    self.assertNotIn("if", recheck)
+                    self.assertNotIn("if", publish)
+                elif workflow == RELEASE_WORKFLOW:
+                    self.assertEqual(arguments, {"tag": "${{ inputs.version }}"})
                     self.assertEqual(entries["needs"], "verify")
+                else:
+                    self.assertEqual(arguments, {"tag": "${{ inputs.tag }}"})
 
         lines = WORKFLOW.read_text().splitlines()
         workflow_call = mapping_block("workflow_call", mapping_block("on", lines, 0), 2)
@@ -158,9 +214,58 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
         worker = mapping_block("mirror", mapping_block("jobs", lines, 0), 2)
         self.assertEqual(direct_entries(worker, 4)["environment"], "release-mirror")
 
+    def test_preflight_skips_release_downloads_and_separates_deployments(self):
+        lines = WORKFLOW.read_text().splitlines()
+        workflow_call = mapping_block("workflow_call", mapping_block("on", lines, 0), 2)
+        inputs = mapping_block("inputs", workflow_call, 4)
+        self.assertEqual(direct_entries(mapping_block("preflight", inputs, 6), 8),
+                         {"type": "boolean", "default": "false"})
+        concurrency = direct_entries(mapping_block("concurrency", lines, 0), 2)
+        self.assertEqual(concurrency["group"], "${{ inputs.preflight && 'proxyscene-release-mirror-preflight' "
+                         "|| 'proxyscene-release-mirror-stable' }}")
+        for step in ("Checkout trusted workflow revision", "Install verification tools",
+                     "Prepare and verify canonical GitHub assets"):
+            self.assertEqual(lines[lines.index("      - name: " + step) + 1], "        if: ${{ !inputs.preflight }}")
+        self.assertIn("          PREFLIGHT: ${{ toJSON(inputs.preflight) }}", lines)
+        self.assertIn("          GH_TOKEN: ${{ !inputs.preflight && github.token || '' }}", lines)
+        evidence = lines.index("      - name: Retain mirror verification evidence")
+        self.assertEqual(lines[evidence + 1], "        if: ${{ always() && !inputs.preflight }}")
+
+    def test_preflight_authenticates_and_closes_without_a_remote_command(self):
+        self.install_stubs()
+        self.environment.update(PREFLIGHT="true", GH_TOKEN="", MIRROR_PORT="2222", TAG="v0.13.0")
+        result = self.execute(SSH_STEP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["connect", "check", "close"])
+        self.assertIn("No remote command", (self.root / "summary").read_text())
+        self.assertEqual(list(self.root.glob("proxyscene-mirror-ssh.*")), [])
+
+    def test_preflight_fails_closed_and_cleans_up(self):
+        self.install_stubs()
+        self.environment.update(PREFLIGHT="true", GH_TOKEN="")
+        for stage, calls in (("key", []), ("pin", []), ("connect", ["connect"]),
+                             ("check", ["connect", "check", "close"]), ("close", ["connect", "check", "close"])):
+            with self.subTest(stage=stage):
+                self.calls.unlink(missing_ok=True)
+                self.environment["FAIL_STAGE"] = stage
+                result = self.execute(SSH_STEP)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.calls.read_text().splitlines() if self.calls.exists() else [], calls)
+                self.assertFalse((self.root / "summary").exists())
+                self.assertEqual(list(self.root.glob("proxyscene-mirror-ssh.*")), [])
+
+    def test_invalid_mode_cannot_reach_the_mirror(self):
+        self.install_stubs()
+        for value in ("", "TRUE", "0", "True", "true "):
+            with self.subTest(mode=value):
+                self.environment["PREFLIGHT"] = value
+                result = self.execute(SSH_STEP)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls.exists())
+
     def test_sync_and_public_verification_precede_promotion_and_cleanup(self):
         self.install_stubs()
-        result = self.execute("Synchronize, verify public bytes, then promote Latest")
+        result = self.execute(SSH_STEP)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls.read_text().splitlines(),
                          ["proxyscene-mirror sync v0.9.0", "verify public",
@@ -174,7 +279,7 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
             with self.subTest(stage=stage):
                 self.calls.unlink(missing_ok=True)
                 self.environment["FAIL_STAGE"] = stage
-                result = self.execute("Synchronize, verify public bytes, then promote Latest")
+                result = self.execute(SSH_STEP)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.calls.read_text().splitlines(), full[:index + 1])
                 self.assertEqual(list(self.root.glob("proxyscene-mirror-ssh.*")), [])
@@ -182,7 +287,7 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
     def test_old_release_is_archived_without_changing_latest(self):
         self.install_stubs()
         self.environment["LATEST_TAG"] = "v0.10.0"
-        result = self.execute("Synchronize, verify public bytes, then promote Latest")
+        result = self.execute(SSH_STEP)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls.read_text().splitlines(), ["proxyscene-mirror sync v0.9.0", "verify public"])
         self.assertEqual(list(self.root.glob("proxyscene-mirror-ssh.*")), [])
@@ -197,7 +302,7 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
                         self.environment.pop(name, None)
                     else:
                         self.environment[name] = value
-                    result = self.execute("Synchronize, verify public bytes, then promote Latest")
+                    result = self.execute(SSH_STEP)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("Mirror credentials are unavailable", result.stderr)
                     self.assertIn("release-mirror Environment", result.stderr)

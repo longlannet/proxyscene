@@ -7,9 +7,9 @@ export LC_ALL=C GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS=''
 gate="${1:?usage: $0 ABSOLUTE_GATE_SCRIPT ABSOLUTE_XRAY_BINARY}"
 binary="${2:?usage: $0 ABSOLUTE_GATE_SCRIPT ABSOLUTE_XRAY_BINARY}"
 module=github.com/xtls/xray-core
-version=v1.260327.1-0.20260908222543-52a412d9e2f5
-commit=52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120
-expected_sum='h1:BsUC2sCXcdVCb09SUh1iWku0ci779t4bUIlKUor1ZRI='
+version=v1.260327.1-0.20261109052709-676eaf66f8f0
+commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+expected_sum='h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo='
 reference_cache="$(go env GOMODCACHE)"
 [[ "$reference_cache" == /* && "$gate" == /* && "$binary" == /* ]] \
   || { printf 'absolute paths are required\n' >&2; exit 1; }

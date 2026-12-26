@@ -197,6 +197,129 @@ func TestNodeProbeURLPolicy(t *testing.T) {
 	}
 }
 
+func TestNodeProbeCommonFailureDoesNotOverwriteSpeedResults(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("node testing uses a locked store")
+	}
+	for _, tc := range []struct{ name, url, want string }{
+		{"HTTP only allowed for global proxy", "http://health.example", "HTTPS"},
+		{"missing core", "https://health.example", "无法验证"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, before := subscriptionUpdateFixture(t)
+			a.cfg.TestURL = tc.url
+			id := before.Nodes[0].ID
+			before.SpeedResults[id] = SpeedResult{NodeID: id, Success: true, LatencyMS: 2, TestedAt: time.Unix(10, 0)}
+			if err := a.saveStore(before); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.testNode(before.Nodes[0]); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("single-node probe missed the same setup error: %v", err)
+			}
+			for _, command := range []string{"test", "auto"} {
+				if err := a.nodeCommand([]string{command}); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("node %s missing batch error: %v", command, err)
+				}
+				assertSubscriptionStoreUnchanged(t, a, before)
+			}
+		})
+	}
+}
+
+func TestMergeSpeedResultsSkipsStaleNodeOrBatch(t *testing.T) {
+	started := time.Unix(100, 0)
+	snapshot := []Node{{ID: "one", RawURL: "trojan://test@one.example:443#old", CreatedAt: started, UpdatedAt: started}}
+	for _, tc := range []struct {
+		name   string
+		change func(*Node)
+		saved  time.Time
+	}{
+		{"newer batch", func(*Node) {}, started.Add(time.Second)},
+		{"same timestamp", func(*Node) {}, started},
+		{"remark changed", func(n *Node) { n.RawURL = "trojan://test@one.example:443#new" }, started.Add(-time.Second)},
+		{"new node version", func(n *Node) { n.UpdatedAt = started.Add(time.Second) }, started.Add(-time.Second)},
+		{"reused ID", func(n *Node) { n.CreatedAt = started.Add(time.Second) }, started.Add(-time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newStore()
+			st.Nodes = append(st.Nodes, snapshot...)
+			tc.change(&st.Nodes[0])
+			saved := SpeedResult{NodeID: "one", LatencyMS: 2, Success: true, TestedAt: tc.saved}
+			st.SpeedResults["one"] = saved
+			result := SpeedResult{NodeID: "one", LatencyMS: 1, Success: true, TestedAt: started}
+			fresh := mergeSpeedResults(st, snapshot, []SpeedResult{result})
+			if st.SpeedResults["one"] != saved || len(fresh) != 0 || fastestNodeID(fresh) != "" {
+				t.Fatal("stale result replaced saved speed or became a selection candidate")
+			}
+		})
+	}
+}
+
+func TestNodeProbeConcurrency(t *testing.T) {
+	const key = "PROXYSCENE_PROBE_CONCURRENCY"
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	if workers, err := nodeProbeWorkerCount(); err != nil || workers != 3 {
+		t.Fatalf("default workers=%d err=%v", workers, err)
+	}
+	for limit := 1; limit <= 3; limit++ {
+		t.Run(itoa(limit), func(t *testing.T) {
+			t.Setenv(key, itoa(limit))
+			workers, err := nodeProbeWorkerCount()
+			if err != nil || workers != limit {
+				t.Fatalf("workers=%d err=%v", workers, err)
+			}
+			nodes := make([]Node, 9)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			var active, peak atomic.Int32
+			release := make(chan struct{})
+			var arrivals atomic.Int32
+			results, err := runNodeProbeBatch(ctx, nodes, workers, func(context.Context, Node) (time.Duration, error) {
+				n := active.Add(1)
+				defer active.Add(-1)
+				for old := peak.Load(); old < n && !peak.CompareAndSwap(old, n); old = peak.Load() {
+				}
+				if arrivals.Add(1) == int32(limit) {
+					close(release)
+				}
+				select {
+				case <-release:
+					return time.Millisecond, nil
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+			})
+			if err != nil || peak.Load() != int32(limit) || len(results) != len(nodes) || arrivals.Load() != int32(len(nodes)) {
+				t.Fatalf("peak=%d calls=%d results=%d err=%v", peak.Load(), arrivals.Load(), len(results), err)
+			}
+		})
+	}
+}
+
+func TestNodeProbeInvalidConcurrencyPreservesStore(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("node testing uses a locked store")
+	}
+	a, before := subscriptionUpdateFixture(t)
+	id := before.Nodes[0].ID
+	before.SpeedResults[id] = SpeedResult{NodeID: id, Success: true, LatencyMS: 2, TestedAt: time.Unix(10, 0)}
+	if err := a.saveStore(before); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"", "0", "-1", "4", "invalid"} {
+		t.Setenv("PROXYSCENE_PROBE_CONCURRENCY", value)
+		for _, command := range []string{"test", "auto"} {
+			if err := a.nodeCommand([]string{command}); err == nil || !strings.Contains(err.Error(), "PROXYSCENE_PROBE_CONCURRENCY") {
+				t.Fatalf("unexpected node %s result for %q: %v", command, value, err)
+			}
+			assertSubscriptionStoreUnchanged(t, a, before)
+		}
+	}
+}
+
 func TestNodeProbeBudgetAndLatency(t *testing.T) {
 	nodes := make([]Node, 80)
 	for i := range nodes {
@@ -205,7 +328,7 @@ func TestNodeProbeBudgetAndLatency(t *testing.T) {
 	var active, maximum, calls atomic.Int32
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	results := runNodeProbes(ctx, nodes, func(ctx context.Context, n Node) (time.Duration, error) {
+	results := runNodeProbes(ctx, nodes, nodeProbeConcurrency, func(ctx context.Context, n Node) (time.Duration, error) {
 		calls.Add(1)
 		now := active.Add(1)
 		defer active.Add(-1)
@@ -263,28 +386,15 @@ func TestNodeProbeChildPrivilegeAndPrivateState(t *testing.T) {
 	defer server.Close()
 	opts := probeFixtureOptions(t, server)
 	var pid int
-	opts.onStartedForTest = func(child int, dir string) {
+	opts.onListeningForTest = func(child int, dir string) {
 		pid = child
-		// Start observes the exec error pipe closing before /proc necessarily
-		// exposes the new argv. Retry only empty reads, never an unsafe argv.
-		deadline := time.Now().Add(time.Second)
-		for {
-			argv, err := os.ReadFile(filepath.Join("/proc", itoa(pid), "cmdline"))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			if len(argv) > 0 {
-				if !strings.Contains(string(argv), "stdin:") || strings.Contains(string(argv), "config.json") {
-					t.Errorf("probe argv exposes configuration path: %q", argv)
-				}
-				break
-			}
-			if !time.Now().Before(deadline) {
-				t.Error("probe argv remained empty after exec")
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
+		argv, err := os.ReadFile(filepath.Join("/proc", itoa(pid), "cmdline"))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if !strings.Contains(string(argv), "stdin:") || strings.Contains(string(argv), "config.json") {
+			t.Error("probe should read private configuration from stdin")
 		}
 		for path, mode := range map[string]os.FileMode{dir: 0o700, filepath.Join(dir, "config.json"): 0o600} {
 			info, err := os.Stat(path)
@@ -341,7 +451,7 @@ func TestNodeProbeChildPrivilegeAndPrivateState(t *testing.T) {
 func TestNodeProbeCancelledBatchDoesNotReturnSuccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
-	results, err := runNodeProbeBatch(ctx, []Node{{ID: "previously-good"}}, func(context.Context, Node) (time.Duration, error) { calls++; cancel(); return time.Millisecond, nil })
+	results, err := runNodeProbeBatch(ctx, []Node{{ID: "previously-good"}}, nodeProbeConcurrency, func(context.Context, Node) (time.Duration, error) { calls++; cancel(); return time.Millisecond, nil })
 	if !errors.Is(err, context.Canceled) || calls != 1 || len(results) != 1 {
 		t.Fatalf("cancelled batch permitted caller to commit: results=%+v err=%v", results, err)
 	}
@@ -360,7 +470,7 @@ func TestNodeProbeInboundAuthenticationAndTargetRestriction(t *testing.T) {
 	}))
 	defer other.Close()
 	opts := probeFixtureOptions(t, target)
-	opts.onStartedForTest = func(pid int, dir string) {
+	opts.onListeningForTest = func(_ int, dir string) {
 		raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
 		if err != nil {
 			t.Error(err)
@@ -379,12 +489,6 @@ func TestNodeProbeInboundAuthenticationAndTargetRestriction(t *testing.T) {
 			return
 		}
 		in := cfg.Inbounds[0]
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if err := waitNodeProbeListener(ctx, pid, in.Port, make(chan struct{})); err != nil {
-			t.Error(err)
-			return
-		}
 		for _, tc := range []struct{ name, password, target string }{
 			{"missing auth", "", target.URL},
 			{"wrong auth", "incorrect", target.URL},

@@ -15,8 +15,10 @@ import (
 )
 
 const subscriptionUserAgent = "proxyscene/1 subscription-client"
+const maxSubscriptionBatchBytes int64 = 32 << 20
 
 var errSubscriptionPolicy = errors.New("订阅访问被安全策略拒绝")
+var errSubscriptionBatchLimit = fmt.Errorf("本次更新订阅内容总量超过上限 %d 字节，请分别更新订阅", maxSubscriptionBatchBytes)
 
 // Only transport/status/read failures may try another route. Never retry policy,
 // oversized/incomplete responses, or node parsing failures through a proxy.
@@ -27,6 +29,9 @@ func (e *subscriptionDownloadError) Error() string { return e.message }
 type subscriptionDownloader struct {
 	direct, proxy *http.Client
 	allowHTTP     bool
+	// A downloader belongs to a single sequential import/update. Both routes
+	// draw from the same budget, including bytes read before a failed transfer.
+	bytesRead int64
 }
 
 func (a *App) subscriptionDownloaderForStore(st *Store) (*subscriptionDownloader, error) {
@@ -57,7 +62,7 @@ func (d *subscriptionDownloader) Close() {
 }
 
 func (d *subscriptionDownloader) Prepare(ctx context.Context, sub string) (preparedSubscription, error) {
-	prepared, directErr := downloadAndPrepareSubscriptionWithContext(ctx, sub, d.allowHTTP, d.direct)
+	prepared, directErr := d.download(ctx, sub, d.direct)
 	var downloadErr *subscriptionDownloadError
 	if directErr == nil || !errors.As(directErr, &downloadErr) || ctx.Err() != nil {
 		return prepared, directErr
@@ -66,7 +71,7 @@ func (d *subscriptionDownloader) Prepare(ctx context.Context, sub string) (prepa
 		return preparedSubscription{}, fmt.Errorf("%w；全局代理未开启，未尝试代理下载", directErr)
 	}
 	fmt.Println("直连下载失败，正在通过当前全局代理重试订阅下载…")
-	prepared, proxyErr := downloadAndPrepareSubscriptionWithContext(ctx, sub, d.allowHTTP, d.proxy)
+	prepared, proxyErr := d.download(ctx, sub, d.proxy)
 	if proxyErr != nil {
 		return preparedSubscription{}, fmt.Errorf("直连：%v；全局代理：%w", directErr, proxyErr)
 	}
@@ -89,22 +94,38 @@ func downloadAndPrepareSubscriptionWithClient(sub string, allowHTTP bool, client
 }
 
 func downloadAndPrepareSubscriptionWithContext(ctx context.Context, sub string, allowHTTP bool, client *http.Client) (preparedSubscription, error) {
+	return (&subscriptionDownloader{allowHTTP: allowHTTP}).download(ctx, sub, client)
+}
+
+func parseSubscriptionURL(sub string) (*url.URL, error) {
 	sub = strings.TrimSpace(sub)
 	if sub == "" {
-		return preparedSubscription{}, fmt.Errorf("订阅链接不能为空")
+		return nil, fmt.Errorf("订阅链接不能为空")
 	}
 	if len(sub) > maxSubscriptionURLBytes {
-		return preparedSubscription{}, fmt.Errorf("订阅链接过长，最多 %d 字节", maxSubscriptionURLBytes)
+		return nil, fmt.Errorf("订阅链接过长，最多 %d 字节", maxSubscriptionURLBytes)
 	}
 	subURL, err := url.Parse(sub)
 	if err != nil || subURL.Host == "" || subURL.Hostname() == "" {
-		return preparedSubscription{}, fmt.Errorf("订阅链接必须是有效的 https 地址")
+		return nil, fmt.Errorf("订阅链接必须是有效的 https 地址")
 	}
 	subURL.Scheme = strings.ToLower(subURL.Scheme)
+	return subURL, nil
+}
+
+func (d *subscriptionDownloader) download(ctx context.Context, sub string, client *http.Client) (preparedSubscription, error) {
+	remaining := maxSubscriptionBatchBytes - d.bytesRead
+	if remaining <= 0 {
+		return preparedSubscription{}, errSubscriptionBatchLimit
+	}
+	subURL, err := parseSubscriptionURL(sub)
+	if err != nil {
+		return preparedSubscription{}, err
+	}
 	switch subURL.Scheme {
 	case "https":
 	case "http":
-		if !allowHTTP {
+		if !d.allowHTTP {
 			return preparedSubscription{}, fmt.Errorf("订阅链接必须使用 https；如确需导入明文 HTTP 订阅，请设置 PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1")
 		}
 		fmt.Println("警告：正在导入明文 HTTP 订阅，内容可能被中间人篡改")
@@ -138,7 +159,14 @@ func downloadAndPrepareSubscriptionWithContext(ctx context.Context, sub string, 
 	if resp.ContentLength > maxSubscriptionBytes {
 		return preparedSubscription{}, fmt.Errorf("订阅内容过大，超过 %d 字节", maxSubscriptionBytes)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
+	if resp.ContentLength > remaining {
+		return preparedSubscription{}, errSubscriptionBatchLimit
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, min(remaining, maxSubscriptionBytes)+1))
+	d.bytesRead += int64(len(b))
+	if int64(len(b)) > remaining || (err != nil && int64(len(b)) == remaining) {
+		return preparedSubscription{}, errSubscriptionBatchLimit
+	}
 	if err != nil {
 		return preparedSubscription{}, &subscriptionDownloadError{"读取订阅内容失败"}
 	}

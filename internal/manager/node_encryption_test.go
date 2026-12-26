@@ -105,7 +105,7 @@ func TestVLESSEncryptionPreservesParametersAndPublicRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user := pn.Outbound["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["users"].([]any)[0].(map[string]any)
+	user := pn.Outbound["settings"].(map[string]any)
 	if user["encryption"] != encryption || user["flow"] != "xtls-rprx-vision" {
 		t.Fatal("encryption or flow was changed")
 	}
@@ -147,7 +147,7 @@ func TestShadowsocks2022Keys(t *testing.T) {
 				t.Fatalf("valid=%v, error=%v", tc.valid, err)
 			}
 			if err == nil {
-				server := pn.Outbound["settings"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+				server := pn.Outbound["settings"].(map[string]any)
 				if server["password"] != tc.password || server["method"] != tc.method {
 					t.Fatal("SS2022 credentials were changed")
 				}
@@ -203,6 +203,11 @@ func requirePinnedNodeConfig(t *testing.T, raw string) {
 	if err := a.writeXrayConfigTo(st, config); err != nil {
 		t.Fatal(err)
 	}
+	requirePinnedXrayFile(t, bin, config)
+}
+
+func requirePinnedXrayFile(t *testing.T, bin, config string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	output, err := exec.CommandContext(ctx, bin, "run", "-test", "-format", "json", "-config", config).CombinedOutput()

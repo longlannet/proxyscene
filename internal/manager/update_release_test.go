@@ -59,7 +59,7 @@ func newUpdateReleaseFixture(t *testing.T) updateReleaseFixture {
 	const commit = "7823daede06af7647a51ce199b35ddb57d25dfbc"
 	r := updateRelease{Tag: tag, Commit: commit, ID: 42, Published: "2026-01-01T00:00:00Z", Source: "github", Notes: "Fixed Hermes compatibility.", Assets: map[string]updateAsset{}}
 	payloads := map[string][]byte{}
-	names := []string{"install.sh", "xray_source_v26.9.9.tar.gz"}
+	names := []string{"install.sh", "xray_source_v26.11.9.tar.gz"}
 	for _, arch := range []string{"amd64", "arm64", "386", "armv7"} {
 		names = append(names, "proxyscene_linux_"+arch+".tar.gz", "proxyscene_bundle_linux_"+arch+".tar.gz")
 	}

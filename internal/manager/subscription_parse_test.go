@@ -97,6 +97,32 @@ func TestSubscriptionDiagnosticsPreserveCompleteness(t *testing.T) {
 	}
 }
 
+func TestSubscriptionURIPreservesPathAndRemarkPunctuation(t *testing.T) {
+	const base = "trojan://test@node.example:443"
+	links := []string{base + "#HK(1)", base + "?type=ws&path=/ws.", base + "#HK%281%29", base + "#node。"}
+	plain := strings.Join(links, "\r\n") + "\n"
+	for _, body := range []string{plain, base64.StdEncoding.EncodeToString([]byte(plain))} {
+		p := prepareUpdateBody(t, "https://feed.example", body)
+		if err := validateSubscriptionRefresh(p); err != nil || len(p.Nodes) != len(links) {
+			t.Fatalf("complete URI list rejected: %v", err)
+		}
+		for i, n := range p.Nodes {
+			if n.RawURL != links[i] {
+				t.Errorf("node %d URL changed", i)
+			}
+		}
+		stream := p.Nodes[1].Parsed.Outbound["streamSettings"].(map[string]any)
+		if p.Nodes[0].Parsed.Name != "HK(1)" || p.Nodes[2].Parsed.Name != "HK(1)" ||
+			stream["wsSettings"].(map[string]any)["path"] != "/ws." {
+			t.Fatal("URI punctuation lost from parsed name or transport")
+		}
+	}
+	loose := prepareUpdateBody(t, "https://feed.example", "see ("+base+").")
+	if !loose.Incomplete || len(loose.Nodes) != 1 || loose.Nodes[0].RawURL != base || validateSubscriptionRefresh(loose) == nil {
+		t.Fatal("loose first-import extraction must stay separate from complete lists")
+	}
+}
+
 func TestSubscriptionDiagnosticsCountUnknownAgainstLimits(t *testing.T) {
 	body := strings.Repeat("unknown://HIDDEN-CREDENTIAL@unknown.example:443\n", maxSubscriptionNodes+1)
 	_, err := prepareSubscriptionBody("https://subscription.example", []byte(body))

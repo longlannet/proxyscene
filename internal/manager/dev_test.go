@@ -62,6 +62,8 @@ func stubDevCommands(t *testing.T) {
 	oldReadNPM := devReadNPMConfig
 	oldMutateNPM := devMutateNPMConfig
 	oldMutateGit := devMutateGitConfig
+	oldGitLock := devReleaseAbandonedGitLock
+	devReleaseAbandonedGitLock = func(*devProxyBackup, localUserIdentity) error { return nil }
 	devReadNPMConfig = func(user string, identity *persistedUserIdentity, key string) (*string, error) {
 		out, err := devOutputAsUser(user, identity, "npm", "config", "get", key)
 		if err != nil {
@@ -80,13 +82,13 @@ func stubDevCommands(t *testing.T) {
 		}
 		return &value, nil
 	}
-	devMutateNPMConfig = func(user string, identity *persistedUserIdentity, key string, expected, desired *string) error {
+	devMutateNPMConfig = func(_ *runtimeUserFiles, user string, identity *persistedUserIdentity, key string, expected, desired *string) error {
 		if desired != nil {
 			return runDevAsPersistedUser(user, identity, "npm", "config", "set", key, *desired)
 		}
 		return runDevAsPersistedUser(user, identity, "npm", "config", "delete", key)
 	}
-	devMutateGitConfig = func(user string, identity *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
+	devMutateGitConfig = func(tx *runtimeUserFiles, user string, identity *persistedUserIdentity, location devGitConfigLocation, expected []string, args ...string) error {
 		return runGitConfigMutationForIdentity(user, identity, location, args...)
 	}
 	devResolveGitTopology = func(string, *persistedUserIdentity) (devGitConfigLocation, error) { return devGitConfigHome, nil }
@@ -105,6 +107,7 @@ func stubDevCommands(t *testing.T) {
 		devReadNPMConfig = oldReadNPM
 		devMutateNPMConfig = oldMutateNPM
 		devMutateGitConfig = oldMutateGit
+		devReleaseAbandonedGitLock = oldGitLock
 	})
 }
 

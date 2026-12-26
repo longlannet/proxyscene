@@ -58,6 +58,8 @@ type Config struct {
 	runtimeOverrides     runtimeConfigOverrideMask
 }
 
+const defaultTestURL = "https://www.google.com/generate_204"
+
 func DefaultConfig() Config {
 	const defaultTGTargets = "hermes-gateway user:root:hermes-gateway"
 	cfg := Config{
@@ -77,7 +79,7 @@ func DefaultConfig() Config {
 		// applyTelegram 对不存在的目标会跳过注入（不生成 phantom drop-in），因此这里锚定
 		// root 用户级 hermes 不会在未安装时留下残留 drop-in。
 		TGTargetServices:     splitFields(defaultTGTargets),
-		TestURL:              envString("PROXYSCENE_TEST_URL", "https://www.google.com/generate_204"),
+		TestURL:              envString("PROXYSCENE_TEST_URL", defaultTestURL),
 		ManageOpenClawConfig: true,
 	}
 

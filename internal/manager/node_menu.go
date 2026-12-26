@@ -256,11 +256,6 @@ func (a *App) menuAddNode(st *Store) error {
 	if err != nil {
 		return err
 	}
-	if len(st.Nodes) != 0 {
-		// Existing stores may use the first-node fallback without an explicit
-		// default. Saving a backup must preserve that selection as well.
-		preview.DefaultNodeID = st.DefaultNodeID
-	}
 	fmt.Printf("保存节点：%s\n", menuNodeLabel(preview, id))
 	if len(st.Nodes) == 0 {
 		fmt.Println("首个节点会自动设为默认节点。")

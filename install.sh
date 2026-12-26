@@ -7,15 +7,14 @@ PATH="$TRUSTED_ROOT_PATH"
 export PATH
 
 SCRIPT_NAME="proxyscene 安装器"
-DEFAULT_GO_VERSION="1.27.1"
+DEFAULT_GO_VERSION="1.27.5"
 DEFAULT_CORE_DIR="/opt/proxyscene"
 DEFAULT_INSTALL_BIN="/usr/local/bin/proxyscene"
 DEFAULT_SYSTEMD_SERVICE="proxyscene.service"
 DEFAULT_RESTORE_SERVICE="proxyscene-restore.service"
 DEFAULT_REPO="longlannet/proxyscene"
 DEFAULT_MANAGER_VERSION="latest"
-DEFAULT_XRAY_VERSION="v26.9.9"
-DEFAULT_XRAY_RELEASE_BASE="https://github.com/XTLS/Xray-core/releases/download/${DEFAULT_XRAY_VERSION}"
+DEFAULT_XRAY_VERSION="v26.11.9-proxyscene.1"
 DEFAULT_DOWNLOAD_TIMEOUT=300
 INSTALL_LOCK_PATH="/run/proxyscene-install.lock"
 TRANSACTION_TMP_ROOT="/run/proxyscene-install-tmp"
@@ -23,27 +22,23 @@ HOST_OWNERSHIP_PATH="/etc/proxyscene-host-ownership.json"
 HOST_LOCK_PATH="/run/proxyscene-host-ownership.lock"
 SYSTEMD_UNIT_DIR="/etc/systemd/system"
 
-# Repository-reviewed digests for the four supported Xray release archives.
-XRAY_SHA256_AMD64="1eb9175d0f0a8f8149c9230a7fc5ae66ce332ed20a53155ce61fe62e3f58b7df"
-XRAY_SHA256_ARM64="3e38d72dfc5eb65c91df0e5583e9b6676c32232041da47de6ae73946b526d66c"
-XRAY_SHA256_386="52a825a06d77f6e2d0d72d8d873b1fd277ae503ac9a2aedb112f4f5db0e347e0"
-XRAY_SHA256_ARMV7="5b2a9e2767c0197f7bd41c2db133f91440e845771e621178e0fd2b8520228e5f"
-XRAY_SIZE_AMD64=21356337
-XRAY_SIZE_ARM64=19837074
-XRAY_SIZE_386=20519149
-XRAY_SIZE_ARMV7=20461728
+# Reviewed ELF digests for the four reproducible proxyscene Xray builds.
+XRAY_SHA256_AMD64="3316b3ef9d6b91e97f38f0c095350810c2a49a9d645dcd2d7c859e76f155b885"
+XRAY_SHA256_ARM64="14387772202596ba1aa1c815687becd8caf9d1d03bd8bd0d4104099101e9acc0"
+XRAY_SHA256_386="90b9b570bb3ef06aa0b7cfdf38664f7b7a4add0158dd0f37f0f3f1a61a68b58d"
+XRAY_SHA256_ARMV7="b315364b03e2ca2681707bd4a7e7526332dcb2fef799a276398883c469547ba3"
 
-# Repository-reviewed Go 1.27.1 archive digests and exact byte sizes. Go does
+# Repository-reviewed Go 1.27.5 archive digests and exact byte sizes. Go does
 # not publish per-archive .sha256 URLs; custom Go versions therefore require an
 # explicit GO_TARBALL_SHA256 instead of changing checksum provenance silently.
-GO_SHA256_386="3b72028095439d2bc0ce84e271cc70328a878d879020c5721eaa46df5f72fbc0"
-GO_SHA256_AMD64="63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445"
-GO_SHA256_ARM64="3450b45a3f9ee8568792736a5c5e70a1f2e9b36c35a8f74958c03e51d7d92bec"
-GO_SHA256_ARMV6L="44893f200fb034791d4188df9fc9b9e73eadbb5fceafd5166703f0b9bab73fc2"
-GO_SIZE_386=68698442
-GO_SIZE_AMD64=70553950
-GO_SIZE_ARM64=67009954
-GO_SIZE_ARMV6L=68968196
+GO_SHA256_386="55e419f43a03c4e560658ffc0ba28b4c7c1e0b7b609305bfc3afebf0f996e1c1"
+GO_SHA256_AMD64="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+GO_SHA256_ARM64="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+GO_SHA256_ARMV6L="405cb7f96e3be002c3751cff0ee4ac18a64358e3bb7c4a33321e91efbaca8b66"
+GO_SIZE_386=68924004
+GO_SIZE_AMD64=70771336
+GO_SIZE_ARM64=67208130
+GO_SIZE_ARMV6L=69182723
 
 GO_VERSION="${GO_VERSION:-$DEFAULT_GO_VERSION}"
 GO_TARBALL_SHA256="${GO_TARBALL_SHA256:-}"
@@ -52,7 +47,7 @@ CORE_DIR="${PROXYSCENE_MANAGER_DIR:-$DEFAULT_CORE_DIR}"
 INSTALL_BIN="${PROXYSCENE_SWITCH_BIN:-$DEFAULT_INSTALL_BIN}"
 SYSTEMD_SERVICE="${PROXYSCENE_SYSTEMD_SERVICE_NAME:-$DEFAULT_SYSTEMD_SERVICE}"
 RESTORE_SERVICE="${PROXYSCENE_BOOT_RESTORE_SERVICE_NAME:-$DEFAULT_RESTORE_SERVICE}"
-XRAY_RELEASE_BASE="${XRAY_RELEASE_BASE:-$DEFAULT_XRAY_RELEASE_BASE}"
+XRAY_RELEASE_BASE="${XRAY_RELEASE_BASE:-}"
 XRAY_ZIP_URL="${XRAY_ZIP_URL:-}"
 XRAY_ZIP_SHA256="${XRAY_ZIP_SHA256:-}"
 SKIP_GO_INSTALL="${SKIP_GO_INSTALL:-0}"
@@ -115,13 +110,13 @@ usage() {
   PROXYSCENE_BUILD_FROM_SOURCE=1                只从当前源码目录编译
 
 常用变量：
-  GO_VERSION=1.27.1                            源码编译需要的 Go 版本；改版本时必须显式提供 SHA256
+  GO_VERSION=1.27.5                            源码编译需要的 Go 版本；改版本时必须显式提供 SHA256
   GO_TARBALL_SHA256=...                        非默认 Go 版本必填；默认版本使用仓库内四架构固定值
   SKIP_GO_INSTALL=1                            只使用 PATH 中已有的受支持 Go
   FORCE_GO_INSTALL=1                           强制使用事务目录中的临时指定 Go
   PROXYSCENE_MANAGER_DIR=/opt/proxyscene       Xray 与状态目录
   PROXYSCENE_SWITCH_BIN=/usr/local/bin/proxyscene
-  XRAY_RELEASE_BASE=https://.../v26.9.9       固定版本 Xray 的下载基址
+  XRAY_RELEASE_BASE=https://...                整合包镜像基址，需显式指定 PROXYSCENE_VERSION
   XRAY_ZIP_URL=https://mirror/xray.zip         自定义当前架构 Xray zip；必须同时提供 SHA256
   XRAY_ZIP_SHA256=...                          自定义 Xray zip 的固定 SHA256
   SKIP_XRAY_INSTALL=1                          保留经文件类型、属主和架构检查的现有 Xray
@@ -216,32 +211,12 @@ arch_go() {
   esac
 }
 
-xray_asset_arch_for_release_arch() {
-  case "$1" in
-    amd64) printf '64\n' ;;
-    arm64) printf 'arm64-v8a\n' ;;
-    386) printf '32\n' ;;
-    armv7) printf 'arm32-v7a\n' ;;
-    *) return 1 ;;
-  esac
-}
-
 xray_sha256_for_release_arch() {
   case "$1" in
     amd64) printf '%s\n' "$XRAY_SHA256_AMD64" ;;
     arm64) printf '%s\n' "$XRAY_SHA256_ARM64" ;;
     386) printf '%s\n' "$XRAY_SHA256_386" ;;
     armv7) printf '%s\n' "$XRAY_SHA256_ARMV7" ;;
-    *) return 1 ;;
-  esac
-}
-
-xray_archive_size_for_release_arch() {
-  case "$1" in
-    amd64) printf '%s\n' "$XRAY_SIZE_AMD64" ;;
-    arm64) printf '%s\n' "$XRAY_SIZE_ARM64" ;;
-    386) printf '%s\n' "$XRAY_SIZE_386" ;;
-    armv7) printf '%s\n' "$XRAY_SIZE_ARMV7" ;;
     *) return 1 ;;
   esac
 }
@@ -411,6 +386,8 @@ validate_online_inputs() {
   release_arch="$(arch_release)" || fatal "当前架构没有受支持的安装产物：$(uname -m)"
   if [[ "$BUILD_FROM_SOURCE" != "1" ]]; then
     validate_release_inputs
+  elif [[ "$SKIP_XRAY_INSTALL" != 1 && -z "$XRAY_ZIP_URL" && "$GO_VERSION" != "$DEFAULT_GO_VERSION" ]]; then
+    fatal "复现配套 Xray 构建必须使用 Go $DEFAULT_GO_VERSION"
   fi
   if [[ -n "$XRAY_ZIP_URL" ]]; then
     [[ "$XRAY_ZIP_URL" == https://* ]] || fatal "XRAY_ZIP_URL 必须是 https 地址"
@@ -418,8 +395,11 @@ validate_online_inputs() {
     [[ -n "$XRAY_ZIP_SHA256" ]] || fatal "自定义 XRAY_ZIP_URL 必须同时设置 XRAY_ZIP_SHA256"
     normalize_sha256 "$XRAY_ZIP_SHA256" >/dev/null || fatal "XRAY_ZIP_SHA256 格式无效"
   else
-    [[ "$XRAY_RELEASE_BASE" == https://* ]] || fatal "XRAY_RELEASE_BASE 必须是 https 地址"
-    url_has_userinfo "$XRAY_RELEASE_BASE" && fatal "XRAY_RELEASE_BASE 不能包含 URL userinfo 凭据"
+    if [[ -n "$XRAY_RELEASE_BASE" ]]; then
+      [[ "$BUILD_FROM_SOURCE" != 1 && "$MANAGER_VERSION" != latest ]] || fatal "整合包镜像需要明确的 Release tag 和预编译安装模式"
+      [[ "$XRAY_RELEASE_BASE" == https://* && "$XRAY_RELEASE_BASE" != *[?#]* ]] || fatal "XRAY_RELEASE_BASE 必须是无查询参数的 https 地址"
+      url_has_userinfo "$XRAY_RELEASE_BASE" && fatal "XRAY_RELEASE_BASE 不能包含 URL userinfo 凭据"
+    fi
     xray_sha256_for_release_arch "$release_arch" >/dev/null || fatal "缺少 Xray 固定 SHA256：$release_arch"
   fi
 }
@@ -660,9 +640,17 @@ validate_host_ownership_for_install() {
 }
 
 validate_managed_core_dir() {
-  local marker="$CORE_DIR/.managed-by-proxyscene" marker_text
+  local marker="$CORE_DIR/.managed-by-proxyscene" marker_text entries lock="$CORE_DIR/.state.lock"
   [[ -d "$CORE_DIR" ]] || return 0
-  if ! find "$CORE_DIR" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+  entries="$(find "$CORE_DIR" -mindepth 1 -maxdepth 1 ! -name .state.lock -print -quit)" \
+    || fatal "无法检查现有管理目录"
+  if [[ -z "$entries" ]]; then
+    # A failed first install in an existing empty directory can leave the
+    # state lock behind. Never unlink a lock another process might still hold.
+    if [[ -e "$lock" || -L "$lock" ]]; then
+      validate_root_regular_file "$lock" "遗留状态锁"
+      [[ "$(stat -c '%u:%g:%a:%s:%h' -- "$lock")" == 0:0:600:0:1 ]] || fatal "无法确认遗留状态锁"
+    fi
     return 0
   fi
   validate_root_regular_file "$marker" "现有管理目录标记"
@@ -742,6 +730,19 @@ acquire_store_runtime_lock() {
   flock -n "$STORE_LOCK_FD" || fatal "另一个 proxyscene 状态事务正在运行，请稍后重试"
 }
 
+# Run after acquiring all locks, including for --offline and SKIP_MANAGER_INIT.
+# Directory enumeration distinguishes an absent record from a failed lookup
+# and includes dangling symlinks and non-regular entries.
+preflight_locked_install() {
+  local pending
+  validate_install_bin
+  validate_host_ownership_for_install
+  [[ -d "$CORE_DIR" ]] || return 0
+  pending="$(find "$CORE_DIR" -mindepth 1 -maxdepth 1 -name runtime-transition.json -print -quit)" \
+    || fatal "无法确认运行事务状态，拒绝升级"
+  [[ -z "$pending" ]] || fatal "存在未完成运行事务，未替换文件。请用原管理程序执行 proxyscene recover 后再升级"
+}
+
 release_runtime_locks() {
   if [[ -n "$STORE_LOCK_FD" ]]; then
     flock -u "$STORE_LOCK_FD" || fatal "无法释放状态锁"
@@ -782,7 +783,7 @@ rollback_transaction() {
     existed="${TX_EXISTED[$i]}"
     if [[ "$existed" == "1" ]]; then
       restore="$(mktemp "$(dirname "$dest")/.proxyscene-restore.XXXXXX")" || { status=1; continue; }
-      cp -p "$backup" "$restore" && mv -f "$restore" "$dest" || status=1
+      cp -p -- "$backup" "$restore" && mv -fT -- "$restore" "$dest" || status=1
       rm -f "$restore"
     else
       rm -f "$dest" || status=1
@@ -792,12 +793,12 @@ rollback_transaction() {
   if [[ "$CORE_DIR_CREATED" == "1" ]]; then
     rmdir "$CORE_DIR" 2>/dev/null || true
   fi
-  [[ -z "$TX_DIR" ]] || rm -rf "$TX_DIR"
   TX_ACTIVE=0
   set -e
   if [[ "$status" != "0" ]]; then
-    printf '[%s] 警告：安装失败，且至少一个文件未能自动回滚。\n' "$SCRIPT_NAME" >&2
+    printf '[%s] 警告：安装失败且回滚未完成。备份与 targets.tsv 已保留在 %s，请在重启前安全保存并核对。\n' "$SCRIPT_NAME" "$TX_DIR" >&2
   else
+    [[ -z "$TX_DIR" ]] || rm -rf -- "$TX_DIR" || printf '回滚后的临时目录清理失败：%s\n' "$TX_DIR" >&2
     printf '[%s] 安装失败，已回滚本次二进制和数据文件替换。\n' "$SCRIPT_NAME" >&2
   fi
 }
@@ -829,6 +830,7 @@ prepare_transaction_tmp_root() {
 
 begin_transaction() {
   prepare_transaction_tmp_root
+  check_backup_space
   TX_DIR="$(mktemp -d "$TRANSACTION_TMP_ROOT/transaction.XXXXXX")" \
     || fatal "无法创建事务临时目录"
   TX_ACTIVE=1
@@ -837,31 +839,59 @@ begin_transaction() {
   validate_trusted_directory_chain "$TX_DIR"
 }
 
+check_backup_space() {
+  local dest size blocks block_size available total=0
+  # Estimate existing-file backups before the first replacement. Downloads,
+  # unpacking and concurrent processes may still consume additional space.
+  for dest in "$INSTALL_BIN" "$CORE_DIR"/{xray,xray-version.txt,LICENSE-Xray,LICENSE-proxyscene,NOTICE,SOURCE-Xray,THIRD_PARTY_LICENSES,THIRD_PARTY_LICENSES-Xray,installation-ownership.json,.managed-by-proxyscene}; do
+    [[ -f "$dest" && ! -L "$dest" ]] || continue
+    size="$(stat -c %s -- "$dest")" || fatal "无法估算安装备份大小"
+    total=$((total + size))
+  done
+  read -r blocks block_size < <(stat -f -c '%a %S' -- "$TRANSACTION_TMP_ROOT") || fatal "无法读取安装备份可用空间"
+  available=$((blocks * block_size))
+  (( available >= total )) || fatal "安装事务空间不足，现有文件备份约需 $total 字节，可用 $available 字节"
+}
+
 commit_transaction() {
   cleanup_executable_go_toolchain || fatal "无法删除临时 Go 工具链"
-  rm -rf -- "$TX_DIR" || fatal "无法删除安装事务临时目录"
-  TX_DIR=""
+  # Once cleanup starts the backup set may be incomplete. Never replay it.
   TX_ACTIVE=0
   trap - EXIT
+  rm -rf -- "$TX_DIR" || printf '已提交，安装临时目录清理失败：%s\n' "$TX_DIR" >&2
+  TX_DIR=""
 }
 
 transactional_replace() {
   local source="$1" dest="$2" mode="$3" label="$4"
-  local parent stage backup existed index
+  local parent stage backup existed index gid=0 metadata
   validate_source_regular_file "$source" "$label"
   parent="$(dirname "$dest")"
   [[ -d "$parent" ]] || fatal "$label 目标父目录不存在：$parent"
   validate_trusted_directory_chain "$parent"
   existed=0
   backup=""
+  index="${#TX_DESTS[@]}"
   if [[ -e "$dest" || -L "$dest" ]]; then
     validate_root_regular_file "$dest" "现有 $label"
+    if [[ "$dest" == "$CORE_DIR/xray" ]]; then
+      metadata="$(stat -c '%u:%g:%a' -- "$dest")" || fatal "无法读取现有 Xray 权限"
+      if [[ "$metadata" != 0:0:700 ]]; then
+        [[ "$metadata" =~ ^0:([1-9][0-9]*):750$ ]] || fatal "现有 Xray 权限不是受管布局，拒绝替换"
+        gid="${BASH_REMATCH[1]}"
+        if [[ "$(stat -c '%u:%g:%a' -- "$CORE_DIR")" != "$metadata" ]] ||
+          ! install_bin_is_owned "$CORE_DIR" "$INSTALL_BIN"; then
+          fatal "无法核对 Xray 服务组和安装归属，拒绝替换"
+        fi
+        mode=750
+      fi
+    fi
     existed=1
-    index="${#TX_DESTS[@]}"
     backup="$TX_DIR/backup-$index"
-    cp -p "$dest" "$backup"
+    cp -p -- "$dest" "$backup" || fatal "无法备份 $label"
   fi
   # Register the rollback record before rename so every visible replacement is journaled.
+  printf '%s\t%s\t%s\n' "$index" "$existed" "$dest" >> "$TX_DIR/targets.tsv" || fatal "无法记录备份目标"
   TX_DESTS+=("$dest")
   TX_BACKUPS+=("$backup")
   TX_EXISTED+=("$existed")
@@ -870,11 +900,11 @@ transactional_replace() {
     rm -f "$stage"
     fatal "无法暂存 $label"
   fi
-  if ! chown 0:0 "$stage"; then
+  if ! chown "0:$gid" "$stage"; then
     rm -f "$stage"
     fatal "无法设置 $label 的属主"
   fi
-  if ! mv -f "$stage" "$dest"; then
+  if ! mv -fT -- "$stage" "$dest"; then
     rm -f "$stage"
     fatal "无法原子替换 $label"
   fi
@@ -893,7 +923,7 @@ ensure_core_dir() {
 
 current_go_version() {
   local command_path="$1" output
-  output="$("$command_path" version 2>/dev/null)" || return 1
+  output="$(GOENV=off GOTOOLCHAIN=local GOWORK=off "$command_path" version 2>/dev/null)" || return 1
   parse_go_version_output "$output"
 }
 
@@ -945,6 +975,14 @@ install_go_toolchain() {
   log "临时 Go 已准备：版本 $actual；安装结束后自动删除"
 }
 
+go_version_for_components() {
+  if [[ "$SKIP_XRAY_INSTALL" != 1 && -z "$XRAY_ZIP_URL" ]]; then
+    go_version_matches_exactly "$1" "$DEFAULT_GO_VERSION"
+  else
+    go_version_meets_requirement "$1" "$GO_VERSION"
+  fi
+}
+
 ensure_go() {
   local existing="" have=""
   if need_cmd go; then
@@ -953,12 +991,12 @@ ensure_go() {
   fi
   if [[ "$SKIP_GO_INSTALL" == "1" ]]; then
     [[ -n "$existing" && -n "$have" ]] || fatal "SKIP_GO_INSTALL=1 但找不到可用 go"
-    go_version_meets_requirement "$have" "$GO_VERSION" \
-      || fatal "现有 Go $have 低于显式要求 $GO_VERSION"
+    go_version_for_components "$have" \
+      || fatal "现有 Go $have 不符合构建要求，管理程序至少需要 $GO_VERSION，配套 Xray 必须使用 $DEFAULT_GO_VERSION"
     GO_BIN="$existing"
     return 0
   fi
-  if [[ -n "$have" && "$FORCE_GO_INSTALL" != "1" ]] && go_version_meets_requirement "$have" "$GO_VERSION"; then
+  if [[ -n "$have" && "$FORCE_GO_INSTALL" != "1" ]] && go_version_for_components "$have"; then
     GO_BIN="$existing"
     log "使用已有 Go：版本 $have"
     return 0
@@ -966,31 +1004,10 @@ ensure_go() {
   install_go_toolchain
 }
 
-xray_download_url_for_arch() {
-  local release_arch="$1" asset_arch
-  if [[ -n "$XRAY_ZIP_URL" ]]; then
-    [[ "$XRAY_ZIP_URL" == https://* ]] || fatal "XRAY_ZIP_URL 必须是 https 地址"
-    [[ -n "$XRAY_ZIP_SHA256" ]] || fatal "自定义 XRAY_ZIP_URL 必须同时设置 XRAY_ZIP_SHA256"
-    printf '%s\n' "$XRAY_ZIP_URL"
-    return 0
-  fi
-  asset_arch="$(xray_asset_arch_for_release_arch "$release_arch")" || fatal "不支持的 Xray 架构：$release_arch"
-  printf '%s/Xray-linux-%s.zip\n' "${XRAY_RELEASE_BASE%/}" "$asset_arch"
-}
-
-xray_expected_sha256_for_arch() {
-  local release_arch="$1"
-  if [[ -n "$XRAY_ZIP_URL" ]]; then
-    normalize_sha256 "$XRAY_ZIP_SHA256" || fatal "XRAY_ZIP_SHA256 格式无效"
-  else
-    xray_sha256_for_release_arch "$release_arch" || fatal "缺少 Xray 固定 SHA256：$release_arch"
-  fi
-}
-
 xray_marker_for_source() {
   local source="$1" value="$2" digest
   case "$source" in
-    official)
+    pinned)
       validate_release_tag "$value" || return 1
       printf '%s\n' "$value"
       ;;
@@ -1005,7 +1022,7 @@ xray_marker_for_source() {
 }
 
 install_xray() {
-  local release_arch url expected unpack file marker marker_source digest expected_size
+  local release_arch expected unpack file marker digest dir
   release_arch="$(arch_release)" || fatal "当前架构没有受支持的 Xray 产物：$(uname -m)"
   if [[ "$SKIP_XRAY_INSTALL" == "1" ]]; then
     validate_root_regular_file "$CORE_DIR/xray" "现有 Xray"
@@ -1019,36 +1036,32 @@ install_xray() {
     return 0
   fi
 
-  url="$(xray_download_url_for_arch "$release_arch")"
-  expected="$(xray_expected_sha256_for_arch "$release_arch")"
-  marker_source=official
   if [[ -n "$XRAY_ZIP_URL" ]]; then
-    marker_source=custom
+    expected="$(normalize_sha256 "$XRAY_ZIP_SHA256")" || fatal "自定义 Xray SHA256 无效"
     log "下载自定义 Xray 归档（架构 $release_arch，版本未知）"
+    fetch_https "$XRAY_ZIP_URL" "$TX_DIR/xray.zip" 104857600 || fatal "下载 Xray 失败"
+    verify_sha256_file "Xray" "$TX_DIR/xray.zip" "$expected"
+    unpack="$TX_DIR/xray-unpack"
+    mkdir "$unpack"
+    unzip -oq "$TX_DIR/xray.zip" xray LICENSE -d "$unpack"
+    marker="$(xray_marker_for_source custom "$expected")" || fatal "无法生成自定义 Xray 来源标记"
   else
-    log "下载固定 Xray ${DEFAULT_XRAY_VERSION}（架构 $release_arch）"
+    [[ "$BUILD_FROM_SOURCE" == 1 && -n "$GO_BIN" ]] || fatal "缺少 Xray 源码构建环境"
+    dir="$(repo_dir)" || fatal "无法确定源码目录"
+    unpack="$GO_TOOLCHAIN_DIR/xray-build"
+    log "按固定依赖构建 Xray $DEFAULT_XRAY_VERSION"
+    run_quiet "编译 Xray" env GO_BIN="$GO_BIN" GOCACHE="$GO_TOOLCHAIN_DIR/go-cache" \
+      GOMODCACHE="$GO_TOOLCHAIN_DIR/go-mod-cache" GOPATH="$GO_TOOLCHAIN_DIR/go-path" \
+      bash "$dir/scripts/xray/build.sh" "$release_arch" "$unpack"
+    verify_sha256_file "自建 Xray" "$unpack/xray" "$(xray_sha256_for_release_arch "$release_arch")"
+    marker="$(xray_marker_for_source pinned "$DEFAULT_XRAY_VERSION")" || fatal "固定 Xray 版本标记无效"
   fi
-  fetch_https "$url" "$TX_DIR/xray.zip" 104857600 || fatal "下载 Xray 失败"
-  verify_sha256_file "Xray" "$TX_DIR/xray.zip" "$expected"
-  if [[ "$marker_source" == "official" ]]; then
-    expected_size="$(xray_archive_size_for_release_arch "$release_arch")" || fatal "缺少 Xray 归档精确大小"
-    [[ "$(stat -c '%s' "$TX_DIR/xray.zip")" == "$expected_size" ]] || fatal "Xray 归档大小与固定官方版本不匹配"
-  fi
-  unpack="$TX_DIR/xray-unpack"
-  mkdir "$unpack"
-  unzip -oq "$TX_DIR/xray.zip" -d "$unpack"
   for file in xray LICENSE; do
-    validate_source_regular_file "$unpack/$file" "Xray 归档中的 $file"
+    validate_source_regular_file "$unpack/$file" "Xray 组件 $file"
   done
   validate_elf_arch "$unpack/xray" "$release_arch" "Xray"
-
   transactional_replace "$unpack/xray" "$CORE_DIR/xray" 700 "Xray"
   transactional_replace "$unpack/LICENSE" "$CORE_DIR/LICENSE-Xray" 600 "Xray 许可证"
-  if [[ "$marker_source" == "official" ]]; then
-    marker="$(xray_marker_for_source official "$DEFAULT_XRAY_VERSION")" || fatal "无法生成官方 Xray 版本标记"
-  else
-    marker="$(xray_marker_for_source custom "$expected")" || fatal "无法生成自定义 Xray 来源标记"
-  fi
   printf '%s\n' "$marker" > "$TX_DIR/xray-version.txt"
   transactional_replace "$TX_DIR/xray-version.txt" "$CORE_DIR/xray-version.txt" 600 "Xray 来源标记"
 }
@@ -1100,7 +1113,12 @@ install_manager_prebuilt() {
   resolve_manager_version
   base="$(release_base_url)"
   checksums_url="$(release_checksums_url)"
-  asset="proxyscene_linux_${arch}.tar.gz"
+  if [[ "$SKIP_XRAY_INSTALL" == 1 || -n "$XRAY_ZIP_URL" ]]; then
+    asset="proxyscene_linux_${arch}.tar.gz"
+  else
+    asset="proxyscene_bundle_linux_${arch}.tar.gz"
+    [[ -z "$XRAY_RELEASE_BASE" ]] || base="${XRAY_RELEASE_BASE%/}"
+  fi
   manifest="$TX_DIR/release-checksums.txt"
 
   log "从官方不可变 Release 下载 $RESOLVED_MANAGER_VERSION 的 checksums.txt"
@@ -1112,6 +1130,13 @@ install_manager_prebuilt() {
 
   unpack="$TX_DIR/manager-unpack"
   mkdir "$unpack"
+  if [[ "$asset" == proxyscene_bundle_* ]]; then
+    tar -xzf "$TX_DIR/$asset" -C "$unpack" "proxyscene_bundle_linux_${arch}"
+    unpack="$unpack/proxyscene_bundle_linux_${arch}"
+    verify_bundle_manifest "$unpack"
+    install_offline_local "$unpack"
+    return 0
+  fi
   tar -xzf "$TX_DIR/$asset" -C "$unpack" \
     proxyscene LICENSE NOTICE SOURCE-Xray THIRD_PARTY_LICENSES THIRD_PARTY_LICENSES-Xray
   validate_source_regular_file "$unpack/proxyscene" "管理程序"
@@ -1134,12 +1159,12 @@ build_manager() {
   local dir out arch
   dir="$(repo_dir)" || fatal "无法确定源码目录"
   [[ -f "$dir/go.mod" ]] || fatal "未找到 go.mod：$dir/go.mod"
-  out="$TX_DIR/proxyscene-source-build"
+  out="$GO_TOOLCHAIN_DIR/proxyscene-source-build"
   arch="$(arch_release)" || fatal "不支持的管理程序架构：$(uname -m)"
   log "编译本地 Go 管理程序"
   run_quiet "编译 Go 管理程序" env \
     CGO_ENABLED=0 GOENV=off GOFLAGS= GOTOOLCHAIN=local GOWORK=off \
-    GOCACHE="$TX_DIR/go-cache" GOMODCACHE="$TX_DIR/go-mod-cache" GOPATH="$TX_DIR/go-path" \
+    GOCACHE="$GO_TOOLCHAIN_DIR/go-cache" GOMODCACHE="$GO_TOOLCHAIN_DIR/go-mod-cache" GOPATH="$GO_TOOLCHAIN_DIR/go-path" \
     "$GO_BIN" build -C "$dir" \
     -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o "$out" ./cmd/proxyscene
   validate_elf_arch "$out" "$arch" "本地构建管理程序"
@@ -1154,8 +1179,13 @@ build_manager() {
 install_manager() {
   if [[ "$BUILD_FROM_SOURCE" == "1" ]]; then
     ensure_go
+    [[ -n "$GO_TOOLCHAIN_DIR" ]] || prepare_executable_go_toolchain_dir
+    install_xray
     build_manager
     return 0
+  fi
+  if [[ "$SKIP_XRAY_INSTALL" == 1 || -n "$XRAY_ZIP_URL" ]]; then
+    install_xray
   fi
   install_manager_prebuilt
 }
@@ -1173,7 +1203,7 @@ verify_bundle_manifest() {
     verify_sha256_file "bundle 组件 $file" "$bdir/$file" "$expected"
   done
   [[ "$(tr -d '\r\n' < "$bdir/xray-version.txt")" == "$DEFAULT_XRAY_VERSION" ]] \
-    || fatal "bundle Xray 版本与安装器固定版本不一致"
+    || fatal "bundle Xray 版本与安装器不匹配，请使用目标版本随包提供的 install.sh"
 }
 
 install_offline_local() {
@@ -1181,7 +1211,8 @@ install_offline_local() {
   arch="$(arch_release)" || fatal "当前架构没有受支持的离线包：$(uname -m)"
   validate_elf_arch "$bdir/proxyscene" "$arch" "bundle 管理程序"
   validate_elf_arch "$bdir/xray" "$arch" "bundle Xray"
-  log "bundle manifest 校验通过，开始离线替换"
+  verify_sha256_file "bundle Xray" "$bdir/xray" "$(xray_sha256_for_release_arch "$arch")"
+  log "bundle manifest 和 Xray 固定摘要校验通过，开始替换"
   transactional_replace "$bdir/proxyscene" "$INSTALL_BIN" 755 "管理程序"
   transactional_replace "$bdir/xray" "$CORE_DIR/xray" 700 "Xray"
   transactional_replace "$bdir/LICENSE-Xray" "$CORE_DIR/LICENSE-Xray" 600 "Xray 许可证"
@@ -1241,8 +1272,7 @@ main() {
     verify_expected_manager
     acquire_host_runtime_lock
     acquire_store_runtime_lock
-    validate_install_bin
-    validate_host_ownership_for_install
+    preflight_locked_install
     begin_transaction
     ensure_core_dir
     install_offline_local "$bdir"
@@ -1257,11 +1287,9 @@ main() {
   install_packages
   acquire_host_runtime_lock
   acquire_store_runtime_lock
-  validate_install_bin
-  validate_host_ownership_for_install
+  preflight_locked_install
   begin_transaction
   ensure_core_dir
-  install_xray
   install_manager
   stage_installation_ownership
   commit_files_then_init

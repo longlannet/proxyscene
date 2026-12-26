@@ -77,6 +77,11 @@ jobs:
           [[ -f "$notes" && ! -L "$notes" && -s "$notes" ]]
           [[ "$(head -n 1 "$notes")" == "# proxyscene ${VERSION}" ]]
           cp -- "$notes" "$RUNNER_TEMP/release-notes.md"
+      - name: Check release version and both stable channels before building
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: python3 -I -B scripts/release_preflight.py --version "$VERSION"
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
@@ -106,19 +111,21 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Static analysis
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 ./...
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - name: Vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
       - name: Shell validation
         run: |
-          for script in install.sh scripts/*.sh; do bash -n "$script"; done
-          shellcheck install.sh scripts/*.sh
+          for script in install.sh scripts/*.sh scripts/xray/*.sh; do bash -n "$script"; done
+          shellcheck install.sh scripts/*.sh scripts/xray/*.sh
           sudo -- bash scripts/install-test.sh
           sudo -- bash scripts/bootstrap-test.sh
       - name: Mirror bootstrap regression tests
         run: sudo -- python3 -I -B scripts/bootstrap-install-test.py
       - name: Mirror publication tests
         run: python3 -B -m unittest discover -s scripts -p '*mirror*test.py' -v
+      - name: Release preflight tests
+        run: python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
       - name: Hermes installation permission tests
         run: sudo -- "$(command -v go)" test ./internal/manager -run '^TestHermes(System|Project|UserProject)' -count=1
       - name: Privileged transaction safety tests
@@ -193,12 +200,13 @@ jobs:
             rm -rf -- "$canary_dir"
           }
           trap cleanup EXIT
-          versions=(v0.7.1 v0.8.0 v0.9.2 v0.11.0)
+          versions=(v0.7.1 v0.8.0 v0.9.2 v0.11.0 v0.12.3)
           digests=(
             08a12e5716166c76095c54f6ea8227db8f623a719051479ceb7d6720c5c0da38
             6f650d09dcb67d1f745b2e381e6358b2821253edea8b365415f9922e0bbe171a
             0464e87cb15fbcfd6f967202d805f2d699952a5c12053b9392d1025d34368cdc
             2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab94643c0bcb4389a195
+            6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc
           )
           for i in "${!versions[@]}"; do
             old_bundle="$canary_dir/proxyscene_bundle_linux_amd64-${versions[$i]}.tar.gz"
@@ -259,7 +267,7 @@ jobs:
               "candidate_commit": public_value("CANDIDATE_COMMIT", r"[0-9a-f]{40}"),
               "checks": [],
           }
-          for tag in ("v0.7.1", "v0.8.0", "v0.9.2", "v0.11.0"):
+          for tag in ("v0.7.1", "v0.8.0", "v0.9.2", "v0.11.0", "v0.12.3"):
               code = exit_code(record(systemd / (tag + ".json")).get("exit_code"))
               summary["checks"].append({"name": "systemd-baseline-" + tag,
                   "executed": code is not None, "passed": code == 0, "exit_code": code})
@@ -309,18 +317,49 @@ jobs:
           name: release-set
           path: dist/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
       - name: Upload reviewed release notes
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-notes
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
+
+  mirror-preflight:
+    name: Check mirror access
+    needs: build
+    uses: ./.github/workflows/mirror-publish.yml
+    with:
+      tag: ${{ inputs.version }}
+      preflight: true
+    secrets:
+      MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+      MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
+    permissions:
+      contents: read
+
+  release-preflight:
+    name: Recheck stable channels before publication
+    needs: mirror-preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the selected revision without write credentials
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require a new version on both stable channels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: python3 -I -B scripts/release_preflight.py --version "$VERSION"
 
   publish:
     name: Publish release
-    needs: build
+    needs: [build, release-preflight]
     runs-on: ubuntu-latest
     env:
       GH_REPO: ${{ github.repository }}

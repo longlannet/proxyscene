@@ -92,10 +92,16 @@ func (a *App) subscriptionCommand(args []string) error {
 	if len(args) == 2 && args[0] == "update" {
 		return a.updateSubscriptions(args[1])
 	}
+	if len(args) == 3 && args[0] == "replace" && args[2] == "--stdin" {
+		return a.replaceSubscription(args[1])
+	}
+	if len(args) == 2 && args[0] == "remove" {
+		return a.removeSubscription(args[1])
+	}
 	if len(args) >= 3 && args[0] == "adopt" {
 		return a.adoptSubscriptionNodes(args[1], args[2:])
 	}
-	return fmt.Errorf("用法：subscription list | subscription update <序号或ID> | subscription update --all | subscription adopt <序号或ID> <节点ID...>")
+	return fmt.Errorf("用法：subscription list | subscription update <序号或ID> | subscription update --all | subscription replace <序号或ID> --stdin | subscription remove <序号或ID> | subscription adopt <序号或ID> <节点ID...>")
 }
 
 func (a *App) subscriptionMenu() error {
@@ -160,14 +166,22 @@ func (a *App) subscriptionMenu() error {
 // Resolve numeric choices against the list that was displayed. A later reload
 // may reorder subscriptions, but must never change which source was selected.
 func subscriptionMenuID(displayed *Store, selector string) (string, error) {
-	if selector == "--all" {
-		return "", fmt.Errorf("请选择单个订阅的序号或 ID")
-	}
-	urls, err := selectSubscriptionURLs(displayed, selector)
+	index, err := singleSubscriptionIndex(displayed, selector)
 	if err != nil {
 		return "", err
 	}
-	return subscriptionID(urls[0]), nil
+	return subscriptionID(displayed.Subscriptions[index]), nil
+}
+
+func singleSubscriptionIndex(st *Store, selector string) (int, error) {
+	if selector == "--all" {
+		return -1, fmt.Errorf("请选择单个订阅的序号或 ID")
+	}
+	urls, err := selectSubscriptionURLs(st, selector)
+	if err != nil {
+		return -1, err
+	}
+	return slices.Index(st.Subscriptions, urls[0]), nil
 }
 
 func (a *App) updateSubscriptions(selector string) error {
@@ -222,15 +236,23 @@ func (a *App) updateSubscriptionsFromSnapshot(snapshot *Store, selector string, 
 		}
 		prepared = append(prepared, next)
 	}
+	return a.withSubscriptionSnapshot(snapshot, func(st *Store) error {
+		return a.commitPreparedSubscriptions(st, prepared)
+	})
+}
+
+// Keep downloads outside the lock. The same saved generation and source order
+// must still be present before applying a selection made against a snapshot.
+func (a *App) withSubscriptionSnapshot(snapshot *Store, commit func(*Store) error) error {
 	return a.withStoreLock(func() error {
 		st, err := a.loadStore()
 		if err != nil {
 			return err
 		}
 		if st.Generation != snapshot.Generation || !slices.Equal(st.Subscriptions, snapshot.Subscriptions) {
-			return fmt.Errorf("下载期间状态发生变化，本次更新未提交，请重试")
+			return fmt.Errorf("下载期间状态发生变化，本次操作未提交，请重试")
 		}
-		return a.commitPreparedSubscriptions(st, prepared)
+		return commit(st)
 	})
 }
 
@@ -441,7 +463,10 @@ func subscriptionNodeName(node preparedNode) string {
 }
 
 func (a *App) commitPreparedSubscriptions(st *Store, prepared []preparedSubscription) error {
-	staged := cloneStore(st)
+	return a.commitStagedSubscriptions(st, cloneStore(st), prepared)
+}
+
+func (a *App) commitStagedSubscriptions(st, staged *Store, prepared []preparedSubscription) error {
 	changes, err := reconcileSubscriptions(staged, prepared)
 	if err != nil {
 		return err

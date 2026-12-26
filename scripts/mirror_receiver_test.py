@@ -21,7 +21,7 @@ release = receiver.release
 
 def fixture(tag="v0.9.0"):
     blobs = {name: (name + " " + tag + "\n").encode() for name in release.FIXED_ASSETS if name != "checksums.txt"}
-    blobs["xray_source_v26.9.9.tar.gz"] = b"source archive fixture\n"
+    blobs["xray_source_v26.11.9.tar.gz"] = b"source archive fixture\n"
     blobs["checksums.txt"] = b"".join(
         f"{hashlib.sha256(blob).hexdigest()}  {name}\n".encode()
         for name, blob in sorted(blobs.items())

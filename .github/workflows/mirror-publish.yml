@@ -6,6 +6,9 @@ on:
       tag:
         required: true
         type: string
+      preflight:
+        type: boolean
+        default: false
     # The job Environment supplies these values. Declare the named secret
     # interface so callers do not need to inherit unrelated repository secrets.
     secrets:
@@ -18,12 +21,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: proxyscene-release-mirror-stable
+  # Read-only checks must not queue behind or displace a pending deployment.
+  group: ${{ inputs.preflight && 'proxyscene-release-mirror-preflight' || 'proxyscene-release-mirror-stable' }}
   cancel-in-progress: false
 
 jobs:
   mirror:
-    name: Verify and mirror immutable release
+    name: ${{ inputs.preflight && 'Check mirror SSH access' || 'Verify and mirror immutable release' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release-mirror
@@ -72,66 +76,89 @@ jobs:
               raise SystemExit("invalid mirror user")
           PYTHON
       - name: Checkout trusted workflow revision
+        if: ${{ !inputs.preflight }}
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - name: Install verification tools
+        if: ${{ !inputs.preflight }}
         run: |
           sudo apt-get update
           sudo apt-get install -y curl openssh-client python3
       - name: Prepare and verify canonical GitHub assets
+        if: ${{ !inputs.preflight }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I scripts/mirror_release.py prepare --tag "$TAG" \
             --directory "$RUNNER_TEMP/mirror-canonical" \
             --record "$RUNNER_TEMP/mirror-release.json"
-      - name: Synchronize, verify public bytes, then promote Latest
+      - name: Check SSH access or synchronize and verify the release
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          PREFLIGHT: ${{ toJSON(inputs.preflight) }}
+          GH_TOKEN: ${{ !inputs.preflight && github.token || '' }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
           MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           umask 077
+          [[ "$PREFLIGHT" == true || "$PREFLIGHT" == false ]]
+          export -n MIRROR_SSH_KEY MIRROR_KNOWN_HOSTS GH_TOKEN
           if [[ -z "${MIRROR_SSH_KEY:-}" || -z "${MIRROR_KNOWN_HOSTS:-}" ]]; then
             echo "Mirror credentials are unavailable; check MIRROR_SSH_KEY and MIRROR_KNOWN_HOSTS in the release-mirror Environment and the caller's named secret mappings." >&2
             exit 1
           fi
           [[ "$MIRROR_SSH_KEY" != *$'\r'* && "$MIRROR_KNOWN_HOSTS" != *$'\r'* ]]
           mirror_ssh_dir="$(mktemp -d "$RUNNER_TEMP/proxyscene-mirror-ssh.XXXXXXXX")"
+          mirror_target="$MIRROR_USER@$MIRROR_HOST"
+          control_socket="$mirror_ssh_dir/control"
           cleanup() {
-            rm -f -- "$mirror_ssh_dir/key" "$mirror_ssh_dir/known_hosts"
+            if [[ -S "$control_socket" ]]; then
+              timeout -k 2 5 "${mirror_ssh[@]}" -S "$control_socket" -O exit "$mirror_target" </dev/null >/dev/null 2>&1 || true
+            fi
+            rm -f -- "$mirror_ssh_dir/key" "$mirror_ssh_dir/known_hosts" "$control_socket"
             rmdir -- "$mirror_ssh_dir"
           }
           trap cleanup EXIT
           printf '%s\n' "$MIRROR_SSH_KEY" > "$mirror_ssh_dir/key"
           printf '%s\n' "$MIRROR_KNOWN_HOSTS" > "$mirror_ssh_dir/known_hosts"
           unset MIRROR_SSH_KEY MIRROR_KNOWN_HOSTS
-          ssh-keygen -y -f "$mirror_ssh_dir/key" </dev/null >/dev/null
+          ssh-keygen -y -P '' -f "$mirror_ssh_dir/key" </dev/null >/dev/null
           mirror_known_host="$MIRROR_HOST"
           [[ "$MIRROR_PORT" == 22 ]] || mirror_known_host="[$MIRROR_HOST]:$MIRROR_PORT"
           ssh-keygen -F "$mirror_known_host" -f "$mirror_ssh_dir/known_hosts" >/dev/null
           mirror_ssh=(
-            ssh -F /dev/null -i "$mirror_ssh_dir/key" -p "$MIRROR_PORT"
+            ssh -F /dev/null -T -i "$mirror_ssh_dir/key" -p "$MIRROR_PORT"
             -o BatchMode=yes -o ConnectTimeout=10 -o ConnectionAttempts=1
             -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes
+            -o PreferredAuthentications=publickey -o UpdateHostKeys=no
+            -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes
             -o "UserKnownHostsFile=$mirror_ssh_dir/known_hosts"
             -o GlobalKnownHostsFile=/dev/null -o ServerAliveInterval=15
-            -o ServerAliveCountMax=3 "$MIRROR_USER@$MIRROR_HOST"
+            -o ServerAliveCountMax=3
           )
-          timeout -k 10 600 "${mirror_ssh[@]}" "proxyscene-mirror sync $TAG" </dev/null
-          python3 -I scripts/mirror_release.py verify --tag "$TAG" \
+          if [[ "$PREFLIGHT" == true ]]; then
+            # Authenticate without opening a session or invoking the forced command.
+            # Bound the master's lifetime even if the runner is interrupted.
+            timeout -k 5 30 "${mirror_ssh[@]}" -S "$control_socket" -o ControlPersist=30 -M -N -f "$mirror_target" </dev/null
+            timeout -k 2 5 "${mirror_ssh[@]}" -S "$control_socket" -O check "$mirror_target" </dev/null
+            timeout -k 2 5 "${mirror_ssh[@]}" -S "$control_socket" -O exit "$mirror_target" </dev/null
+            printf 'Verified mirror SSH host and authentication for %s. No remote command was sent.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          timeout -k 10 600 "${mirror_ssh[@]}" "$mirror_target" "proxyscene-mirror sync $TAG" </dev/null
+          GH_TOKEN="$GH_TOKEN" python3 -I scripts/mirror_release.py verify --tag "$TAG" \
             --directory "$RUNNER_TEMP/mirror-canonical" \
             --output "$RUNNER_TEMP/mirror-public"
 
           # An older version can be archived without moving the stable pointer.
-          latest_tag="$(gh api repos/longlannet/proxyscene/releases/latest --jq .tag_name)"
+          latest_tag="$(GH_TOKEN="$GH_TOKEN" gh api repos/longlannet/proxyscene/releases/latest --jq .tag_name)"
           if [[ "$latest_tag" == "$TAG" ]]; then
-            timeout -k 10 300 "${mirror_ssh[@]}" "proxyscene-mirror promote $TAG" </dev/null
-            python3 -I scripts/mirror_release.py verify --tag "$TAG" \
+            timeout -k 10 300 "${mirror_ssh[@]}" "$mirror_target" "proxyscene-mirror promote $TAG" </dev/null
+            GH_TOKEN="$GH_TOKEN" python3 -I scripts/mirror_release.py verify --tag "$TAG" \
               --directory "$RUNNER_TEMP/mirror-canonical" \
               --output "$RUNNER_TEMP/mirror-stable" --stable
             printf 'Published and verified mirror Latest: %s\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
@@ -139,7 +166,7 @@ jobs:
             printf 'Archived and verified %s; GitHub Latest is %s.\n' "$TAG" "$latest_tag" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Retain mirror verification evidence
-        if: always()
+        if: ${{ always() && !inputs.preflight }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mirror-verification

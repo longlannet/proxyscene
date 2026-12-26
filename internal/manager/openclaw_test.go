@@ -83,7 +83,7 @@ func newOpenClawTestHarness(t *testing.T, initialConfig string) *openClawTestHar
 		}
 		return readRegularFileNoFollow(path, max)
 	}
-	openClawWriteUserConfigCAS = func(user string, _ *persistedUserIdentity, path string, expected, data []byte, perm os.FileMode) error {
+	openClawWriteUserConfigCAS = func(_ *runtimeUserFiles, user string, _ *persistedUserIdentity, path string, expected, data []byte, perm os.FileMode) error {
 		if user != h.user || path != h.configPath {
 			return errors.New("unexpected test config path")
 		}
