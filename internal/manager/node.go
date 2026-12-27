@@ -1258,11 +1258,7 @@ func (a *App) nodeCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		return a.withStoreLock(func() error {
-			st, err := a.loadStore()
-			if err != nil {
-				return err
-			}
+		return a.withNodeChange(func(st *Store) error {
 			mode, scope := storeRuntimeSyncNone, ""
 			if parsed.SetDefault || len(st.Nodes) == 0 {
 				mode, scope = storeRuntimeSyncXray, "default"
@@ -1296,7 +1292,7 @@ func (a *App) nodeCommand(args []string) error {
 		if len(args) != 2 || scope != "all" && !knownScene(Scene(scope)) {
 			return fmt.Errorf("用法：node follow <global|dev|telegram|all>")
 		}
-		return a.withLockedStoreRoot(func(st *Store) error {
+		return a.withNodeChange(func(st *Store) error {
 			if !hasNodeBinding(st, scope) {
 				fmt.Println("所选场景已跟随默认节点。")
 				return nil
@@ -1304,11 +1300,7 @@ func (a *App) nodeCommand(args []string) error {
 			return a.commitNodeSelection(st, followDefaultNode(scope))
 		})
 	}
-	return a.withStoreLock(func() error {
-		st, err := a.loadStore()
-		if err != nil {
-			return err
-		}
+	return a.withNodeChange(func(st *Store) error {
 		switch args[0] {
 		case "remove", "delete":
 			if len(args) != 2 {
@@ -1775,7 +1767,7 @@ func (a *App) autoSelectWithLock(scope string) error {
 }
 
 func (a *App) commitAutoSelection(snapshot *Store, scope string, results []SpeedResult) error {
-	return a.withLockedStoreRoot(func(st *Store) error {
+	return a.withNodeChange(func(st *Store) error {
 		// In particular, "auto all" must not remove a pin added while probes ran.
 		if !reflect.DeepEqual(st, snapshot) {
 			return fmt.Errorf("测速期间节点或配置发生变化，未切换节点，请重试")

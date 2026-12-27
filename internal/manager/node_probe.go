@@ -101,7 +101,7 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 		if err != nil {
 			return 0, err
 		}
-		targets = nodeProbePlan{{label: nodeProbeTarget, url: target}}
+		targets = nodeProbePlan{{label: nodeProbeTarget, url: target, require204: opts.targetURL == "" && !a.cfg.testURLExplicit && a.cfg.TestURL == defaultTestURL}}
 	}
 	startup := opts.startupTimeout
 	if startup <= 0 {
@@ -155,7 +155,7 @@ func (a *App) probeParsedNode(ctx context.Context, pn *parsedNode, opts nodeProb
 		return 0, fmt.Errorf("无法生成节点测试入站认证")
 	}
 	password := hex.EncodeToString(secret)
-	config, err := renderNodeProbeConfig(pn, targets, port, password)
+	config, err := a.cfg.renderNodeProbeConfig(pn, targets, port, password)
 	if err != nil {
 		return 0, fmt.Errorf("无法生成节点测试配置")
 	}
@@ -256,7 +256,7 @@ func (target nodeProbeEndpoint) request(ctx context.Context, client *http.Client
 	return latency, nil
 }
 
-func renderNodeProbeConfig(pn *parsedNode, targets nodeProbePlan, port int, password string) ([]byte, error) {
+func (c Config) renderNodeProbeConfig(pn *parsedNode, targets nodeProbePlan, port int, password string) ([]byte, error) {
 	if pn == nil || pn.Outbound == nil {
 		return nil, fmt.Errorf("没有节点出站")
 	}
@@ -276,12 +276,17 @@ func renderNodeProbeConfig(pn *parsedNode, targets nodeProbePlan, port int, pass
 		}
 		rules = append(rules, rule)
 	}
-	return json.Marshal(map[string]any{
+	cfg := map[string]any{
 		"log":       map[string]any{"loglevel": "none"},
 		"inbounds":  []any{inbound("probe-http", "127.0.0.1", port, "http", map[string]any{"accounts": []any{map[string]any{"user": "probe", "pass": password}}})},
 		"outbounds": []any{map[string]any{"tag": "blocked", "protocol": "blackhole"}, outbound},
 		"routing":   map[string]any{"domainStrategy": "AsIs", "rules": rules},
-	})
+	}
+	if c.usesNodeDNS(pn.EndpointHost) {
+		setNodeDNSDialer(outbound)
+		cfg["dns"] = nodeDNSConfig()
+	}
+	return json.Marshal(cfg)
 }
 
 func (a *App) openNodeProbeCore() (*os.File, error) {

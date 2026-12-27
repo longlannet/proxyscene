@@ -46,6 +46,8 @@ func (a *App) Run(args []string) (err error) {
 		return a.subscriptionCommand(args[1:])
 	case "update":
 		return a.updateCommand(args[1:])
+	case "dns":
+		return a.dnsCommand(args[1:])
 	case "test":
 		return a.testProxy()
 	case "failover":
@@ -96,7 +98,8 @@ func (a *App) help() {
 	fmt.Println("  proxyscene node auto [范围]         按代理请求延迟自动选用可用节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
 	fmt.Println("  proxyscene node use '节点ID' [范围] 使用指定节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
 	fmt.Println("  use 和 auto 的 all 会清除所有单独绑定，default 保留单独绑定")
-	fmt.Println("  proxyscene test                    通过全局代理测试连通性")
+	fmt.Println("  proxyscene dns on|off|status       节点独立解析（直连 Google 和 Cloudflare，默认关闭）")
+	fmt.Println("  proxyscene test                    核对全局节点并分项检测 DNS 与全局 HTTP 入口")
 	fmt.Println("  proxyscene status                  查看状态")
 	fmt.Println("  proxyscene update --check           检查程序新版本和更新说明")
 	fmt.Println("  proxyscene update [--yes] [--source github|mirror]  升级程序")
@@ -329,6 +332,7 @@ func (a *App) status() error {
 		return err
 	}
 	a.printSceneStatus(st)
+	a.printDNSStatus(st)
 	fmt.Printf("核心目录：%s\n", a.cfg.CoreDir)
 	fmt.Printf("Xray：%s\n", a.cfg.XrayBin())
 	fmt.Printf("配置：%s\n", a.cfg.XrayConfig())

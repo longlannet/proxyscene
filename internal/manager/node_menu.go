@@ -198,7 +198,7 @@ func printMenuNodeChanges(before, after *Store) {
 }
 
 func (a *App) withMenuNodeSnapshot(snapshot *Store, action func(*Store) error) error {
-	return a.withLockedStoreRoot(func(current *Store) error {
+	return a.withNodeChange(func(current *Store) error {
 		if snapshot == nil || !reflect.DeepEqual(snapshot, current) {
 			return fmt.Errorf("交互期间节点或配置发生变化，本次操作未提交，请重新选择并确认")
 		}

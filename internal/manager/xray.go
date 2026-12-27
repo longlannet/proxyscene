@@ -6,12 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"syscall"
-	"time"
 )
 
 func (a *App) ensureCoreDirs() error {
@@ -177,6 +174,7 @@ func (a *App) renderXrayConfig(st *Store) ([]byte, error) {
 	inbounds := []any{}
 	rules := []any{}
 	outbounds := []any{}
+	var independentDNS bool
 
 	addRoute := func(inboundTags []string, outbound map[string]any, sceneInbounds ...any) {
 		inbounds = append(inbounds, sceneInbounds...)
@@ -187,11 +185,15 @@ func (a *App) renderXrayConfig(st *Store) ([]byte, error) {
 		if !st.SceneEnabled[scene] {
 			return nil
 		}
-		outbound, err := a.outboundForScene(st, scene, outboundTag)
+		node, err := a.outboundForScene(st, scene, outboundTag)
 		if err != nil {
 			return err
 		}
-		addRoute(inboundTags, outbound, sceneInbounds...)
+		if a.cfg.usesNodeDNS(node.EndpointHost) {
+			setNodeDNSDialer(node.Outbound)
+			independentDNS = true
+		}
+		addRoute(inboundTags, node.Outbound, sceneInbounds...)
 		return nil
 	}
 
@@ -226,6 +228,9 @@ func (a *App) renderXrayConfig(st *Store) ([]byte, error) {
 		"routing":   map[string]any{"domainStrategy": "AsIs", "rules": rules},
 		"outbounds": outbounds,
 	}
+	if independentDNS {
+		cfg["dns"] = nodeDNSConfig()
+	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return nil, err
@@ -240,7 +245,7 @@ func inbound(tag, listen string, port int, protocol string, settings map[string]
 	return map[string]any{"tag": tag, "listen": listen, "port": port, "protocol": protocol, "settings": settings}
 }
 
-func (a *App) outboundForScene(st *Store, scene Scene, tag string) (map[string]any, error) {
+func (a *App) outboundForScene(st *Store, scene Scene, tag string) (*parsedNode, error) {
 	id := st.selectedNodeID(scene)
 	if id == "" {
 		return nil, fmt.Errorf("没有可用节点")
@@ -254,7 +259,7 @@ func (a *App) outboundForScene(st *Store, scene Scene, tag string) (map[string]a
 		return nil, err
 	}
 	pn.Outbound["tag"] = tag
-	return pn.Outbound, nil
+	return pn, nil
 }
 
 func (a *App) checkXrayConfigAt(path string) error {
@@ -286,31 +291,5 @@ func (a *App) testProxy() error {
 	if st.selectedNodeID(SceneGlobal) == "" {
 		return fmt.Errorf("全局代理没有可用节点，请先添加或选择节点")
 	}
-	proxyURL, err := url.Parse(a.cfg.HTTPAddr(SceneGlobal))
-	if err != nil {
-		return fmt.Errorf("全局代理地址无效：%s", a.cfg.HTTPAddr(SceneGlobal))
-	}
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		},
-	}
-	req, err := http.NewRequest(http.MethodGet, a.cfg.TestURL, nil)
-	if err != nil {
-		return fmt.Errorf("创建代理测试请求失败，请检查测试地址")
-	}
-	req.Header.Set("User-Agent", "proxyscene/"+Version)
-	start := time.Now()
-	resp, err := client.Do(req)
-	elapsed := time.Since(start).Milliseconds()
-	if err != nil {
-		return fmt.Errorf("全局代理测试失败：请确认全局代理已开启、节点可用，并且 %s 正在监听", a.cfg.HTTPAddr(SceneGlobal))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		return fmt.Errorf("全局代理测试失败：HTTP 状态码 %d，耗时 %dms", resp.StatusCode, elapsed)
-	}
-	fmt.Printf("全局代理测试通过：HTTP 状态码 %d，耗时 %dms\n", resp.StatusCode, elapsed)
-	return nil
+	return a.diagnoseScenes(st, []Scene{SceneGlobal})
 }

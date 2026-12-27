@@ -150,6 +150,11 @@ func TestFailoverTransaction(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc == "switch" {
+				expectSwitchCheck(t, SceneGlobal)
+			} else {
+				expectSwitchCheck(t)
+			}
 			var seen []string
 			err = a.failoverCheck(func(_ context.Context, nodes []Node, scenes []Scene) ([]SpeedResult, error) {
 				if !slices.Equal(scenes, []Scene{SceneGlobal}) || len(nodes) != 1 {

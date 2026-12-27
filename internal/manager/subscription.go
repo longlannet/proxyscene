@@ -244,7 +244,8 @@ func (a *App) updateSubscriptionsFromSnapshot(snapshot *Store, selector string, 
 // Keep downloads outside the lock. The same saved generation and source order
 // must still be present before applying a selection made against a snapshot.
 func (a *App) withSubscriptionSnapshot(snapshot *Store, commit func(*Store) error) error {
-	return a.withStoreLock(func() error {
+	var committed *Store
+	err := a.withStoreLock(func() error {
 		st, err := a.loadStore()
 		if err != nil {
 			return err
@@ -252,8 +253,18 @@ func (a *App) withSubscriptionSnapshot(snapshot *Store, commit func(*Store) erro
 		if st.Generation != snapshot.Generation || !slices.Equal(st.Subscriptions, snapshot.Subscriptions) {
 			return fmt.Errorf("下载期间状态发生变化，本次操作未提交，请重试")
 		}
+		committed = st
 		return commit(st)
 	})
+	if err == nil && committed.Generation != snapshot.Generation {
+		// Match the installed runtime even when the caller overrides ports.
+		if live, e := a.appForStoreRuntime(committed); e == nil {
+			live.checkSwitchedScenes(nodeRoutes(snapshot), committed)
+		} else {
+			fmt.Println("订阅已保存，无法核对代理的运行配置，跳过出网检测。")
+		}
+	}
+	return err
 }
 
 func validateSubscriptionRefresh(prepared preparedSubscription) error {

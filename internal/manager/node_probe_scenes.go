@@ -22,6 +22,7 @@ const (
 type nodeProbeEndpoint struct {
 	label            string
 	url              *url.URL
+	require204       bool
 	telegramRedirect bool
 }
 
@@ -84,7 +85,7 @@ func (c Config) nodeProbePlan(scenes []Scene) (nodeProbePlan, error) {
 		if err != nil {
 			return nil, err
 		}
-		plan = append(plan, nodeProbeEndpoint{label: endpoint.label, url: u, telegramRedirect: endpoint.scene == SceneTelegram})
+		plan = append(plan, nodeProbeEndpoint{label: endpoint.label, url: u, require204: endpoint.scene == SceneGlobal, telegramRedirect: endpoint.scene == SceneTelegram})
 	}
 	return plan, nil
 }
@@ -167,11 +168,14 @@ func (p nodeProbePlan) request(ctx context.Context, client *http.Client) (time.D
 }
 
 func (target nodeProbeEndpoint) accepts(resp *http.Response) bool {
+	if target.require204 {
+		return resp.StatusCode == http.StatusNoContent
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return true
 	}
 	// api.telegram.org redirects its root to the public Bot API page.
 	// Verify that exact response without following it or using a bot token.
 	return target.telegramRedirect && resp.StatusCode == http.StatusFound &&
-		resp.Header.Get("Location") == "https://core.telegram.org/bots"
+		len(resp.Header.Values("Location")) == 1 && resp.Header.Get("Location") == "https://core.telegram.org/bots"
 }

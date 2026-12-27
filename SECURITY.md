@@ -35,7 +35,7 @@ unused. An unavailable or inconsistent channel blocks publication.
 Checks include module verification, formatting, normal and race tests, static and vulnerability
 analysis, two byte-for-byte matching builds for each of four architectures, and exact archive
 and checksum validation. Disposable Debian systemd tests cover upgrades from v0.8.0, v0.9.2,
-v0.11.0, v0.12.3 and v0.13.0, plus safe refusal of v0.7.1 installations lacking historical runtime
+v0.11.0, v0.12.3, v0.13.0, v0.14.0 and v0.15.0, plus safe refusal of v0.7.1 installations lacking historical runtime
 configuration. The workflow retains the `release-set` and `release-notes` artifacts for seven days.
 
 After the build and tests, a read-only job uses the `release-mirror` environment to check the
@@ -218,6 +218,25 @@ phase. Cleanup restores only a target that still matches recorded managed bytes.
 either fixed path without a valid journal. If an operator changes a managed regular file, that exact
 state is durably reclassified as the new original before the other target is restored, then ownership
 is released without overwriting the operator's content.
+
+### Node DNS and live diagnostics
+
+Node DNS defaults to the system resolver. Opting in with `proxyscene dns on`
+discloses endpoint names to public resolvers (Google and Cloudflare) over plaintext
+TCP port 53. The network can observe or alter replies. Common local suffixes and
+single-label names retain system resolution. Operators with private DNS or custom
+hosts entries should keep the default. The manager leaves the system resolver
+and subscription validation unchanged. Resolver loop warnings cover only common
+dnscrypt-proxy configurations and cannot prove the absence of a loop.
+
+Switching active routes can send checks through the new HTTP listeners after
+commit, including on subscription replacements. The default system DNS check
+resolves www.google.com and eligible system-resolved endpoint names. An explicit
+test URL replaces the default targets for manual checks and suppresses the
+extra DNS probes. Use non-sensitive URLs. Plain HTTP paths can be exposed to
+proxy logs or peers. HTTP query strings and URL credentials are rejected by
+live diagnostics. Do not interpret a successful check as proof of a specific
+public exit IP, user identity, or Telegram bot authentication.
 
 ### Telegram listeners
 

@@ -601,6 +601,7 @@ func (a *App) compensateCorePlan(p *runtimeCorePlan, checkpoint func() error) er
 		}
 	}
 	changed := false
+	restarted := false
 	for _, file := range files {
 		restore, err := file.needsRestore()
 		if err != nil {
@@ -665,6 +666,7 @@ func (a *App) compensateCorePlan(p *runtimeCorePlan, checkpoint func() error) er
 			if err := a.waitCoreRestartExecution(p.BeforeUnit, p.BeforeConfig, beforeIdentity, p.BinaryDigest); err != nil {
 				return err
 			}
+			restarted = true
 		}
 	} else if state.Active == "active" {
 		if err := systemctlRun("恢复核心停止状态", "stop", "--", a.cfg.SystemdService); err != nil {
@@ -700,6 +702,14 @@ func (a *App) compensateCorePlan(p *runtimeCorePlan, checkpoint func() error) er
 		}
 		if !untouched {
 			if err := coreVerifyExecution(a, confirmed, p.BeforeUnit.Content, beforeIdentity, p.BinaryDigest, true); err != nil {
+				return err
+			}
+		}
+		// A failed store commit may have left the candidate's receipt behind.
+		// Only attest a restored service we actually restarted and verified.
+		if restarted && wantEnabled {
+			restored := &runtimeCorePlan{AfterUnit: p.BeforeUnit, AfterConfig: p.BeforeConfig, Identity: beforeIdentity, BinaryDigest: p.BinaryDigest}
+			if err := a.saveCoreLoaded(restored); err != nil {
 				return err
 			}
 		}

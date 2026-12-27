@@ -195,7 +195,8 @@ func (a *App) failoverCheck(probe failoverProbe) error {
 	if err != nil {
 		return err
 	}
-	return a.withFailoverLock(func() error {
+	var switched *Store
+	err = a.withFailoverLock(func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -235,6 +236,7 @@ func (a *App) failoverCheck(probe failoverProbe) error {
 			}); err != nil {
 				return err
 			}
+			switched = st
 			fmt.Println("默认节点连续三次检测失败，已切换到通过各跟随场景检测的备用节点")
 		} else if next.Failures == 0 {
 			fmt.Println("默认节点检测通过")
@@ -248,4 +250,8 @@ func (a *App) failoverCheck(probe failoverProbe) error {
 		}
 		return nil
 	})
+	if err == nil && switched != nil {
+		a.checkSwitchedScenes(nodeRoutes(snapshot), switched)
+	}
+	return err
 }
