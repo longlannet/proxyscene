@@ -265,7 +265,7 @@ func TestClashGeneratedConfigsPassPinnedXray(t *testing.T) {
 			prepared := prepareUpdateBody(t, "https://subscription.example", "proxies:\n - "+tc.entry+"\n")
 			a := testApp(t)
 			st := newStore()
-			if _, err := a.addPreparedNodeIndexed(st, prepared.Nodes[0], "", "default", nil); err != nil {
+			if _, err := a.addPreparedNode(st, prepared.Nodes[0], "", "default"); err != nil {
 				t.Fatal(err)
 			}
 			st.SceneEnabled[SceneGlobal] = true

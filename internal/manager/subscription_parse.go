@@ -187,12 +187,6 @@ func prepareSubscriptionBody(sub string, body []byte) (preparedSubscription, err
 	return prepared, nil
 }
 
-// extractNodeURLs 从订阅文本中提取节点链接。协议 scheme 前要求一个边界（行首或
-// 空白/引号/括号等），避免把 "xvless://..." 这类词中出现的 scheme 误当成链接。
-// 注意：URL 字符集仍保留逗号，因为部分链接的查询参数（如 ws host 列表）合法含逗号；
-// 订阅标准是按行分隔，逗号拼接属非标准用法。
-var nodeURLPattern = regexp.MustCompile(`(?i)(?:^|[\s'"<>(){}])((?:vless|vmess|trojan|ss|shadowsocks|hysteria2|hy2)://[^\s<>'"]+)`)
-
 // Unknown schemes are counted without printing their arbitrary names. This
 // also keeps a large unsupported feed under the same work and node limits.
 var subscriptionURLPattern = regexp.MustCompile(`(?i)(?:^|[\s'"<>(){}])([a-z][a-z0-9+.-]*://[^\s<>'"]+)`)
@@ -213,10 +207,6 @@ func extractSubscriptionURLsLimited(s string, limit int) (urls []string, incompl
 		urls = append(urls, field)
 	}
 	return urls, false, false
-}
-
-func extractNodeURLsLimited(s string, limit int) ([]string, bool) {
-	return extractURLsMatchingLimited(nodeURLPattern, s, limit)
 }
 
 func extractURLsMatchingLimited(pattern *regexp.Regexp, s string, limit int) ([]string, bool) {

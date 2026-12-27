@@ -313,21 +313,6 @@ func snapshotDevProxyConfig(user string, ownership *devProxyBackup, gitAvailable
 	return snapshot, nil
 }
 
-func appendUniqueTelegramTarget(targets []systemdTargetName, target systemdTargetName) []systemdTargetName {
-	key := canonicalTelegramTargetName(target)
-	for _, existing := range targets {
-		if canonicalTelegramTargetName(existing) == key {
-			return targets
-		}
-	}
-	return append(targets, target)
-}
-
-func (a *App) verifyKnownTelegramTargetIdentity(target systemdTargetName) (bool, error) {
-	_, managed, err := a.knownTelegramTargetIdentity(target)
-	return managed, err
-}
-
 func (a *App) knownTelegramTargetIdentity(target systemdTargetName) (*persistedUserIdentity, bool, error) {
 	identity, hermesOwned, openClawOwned, err := a.telegramTargetOwnership(target)
 	if err != nil {
@@ -337,24 +322,6 @@ func (a *App) knownTelegramTargetIdentity(target systemdTargetName) (*persistedU
 		return nil, false, fmt.Errorf("目标 %s 同时出现在 Hermes 与 OpenClaw ownership journal 中", canonicalTelegramTargetName(target))
 	}
 	return identity, hermesOwned || openClawOwned, nil
-}
-
-func (a *App) validateTelegramTargetOwnershipClass(target systemdTargetName, isOpenClaw bool) error {
-	_, hermesOwned, openClawOwned, err := a.telegramTargetOwnership(target)
-	if err != nil {
-		return err
-	}
-	key := canonicalTelegramTargetName(target)
-	if hermesOwned && openClawOwned {
-		return fmt.Errorf("目标 %s 同时出现在 Hermes 与 OpenClaw ownership journal 中", key)
-	}
-	if isOpenClaw && hermesOwned {
-		return fmt.Errorf("目标 %s 当前识别为 OpenClaw，但仍由 Hermes ownership journal 持有；拒绝在清理旧 ownership 前修改配置", key)
-	}
-	if !isOpenClaw && openClawOwned {
-		return fmt.Errorf("目标 %s 当前识别为 Hermes，但仍由 OpenClaw ownership journal 持有；拒绝在清理旧 ownership 前写入 drop-in", key)
-	}
-	return nil
 }
 
 func (a *App) telegramTargetOwnership(target systemdTargetName) (*persistedUserIdentity, bool, bool, error) {
@@ -462,29 +429,6 @@ func (a *App) restartTelegramTargetForOperation(target systemdTargetName, releas
 	return confirmTelegramTargetRunning(target, identity)
 }
 
-// warnSystemWideUserTelegramUnits 扫描系统级 user-unit 目录（这些单元对所有用户的
-// systemctl --user 生效），若发现疑似 Telegram 客户端单元，提示无法自动判定作用用户、
-// 请用 PROXYSCENE_TG_SERVICES 显式指定 user:用户名:服务名。
-func warnSystemWideUserTelegramUnits() error {
-	var errs []error
-	for _, root := range globalUserUnitRoots() {
-		if err := walkTelegramUnitFiles(root, func(path, service string) error {
-			related, err := telegramRelatedUnit(path, service)
-			if err != nil {
-				return err
-			}
-			if !related {
-				return nil
-			}
-			fmt.Printf("提示：发现系统级用户单元 %s（%s），它对所有用户的 systemctl --user 生效，无法自动判定作用用户，已跳过；如需接管请显式设置 PROXYSCENE_TG_SERVICES='user:用户名:%s'\n", service, root, service)
-			return nil
-		}); err != nil {
-			errs = append(errs, fmt.Errorf("扫描系统级用户单元目录 %s 失败：%w", root, err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
 func telegramProxyEnvContent(cfg Config) string {
 	return fmt.Sprintf("# 由 proxyscene 管理\n%s", telegramProxyEnvironmentLines(cfg))
 }
@@ -523,44 +467,17 @@ func telegramProxySystemdEnvironmentLines(cfg Config) string {
 }
 
 func (a *App) restoreTelegram(st *Store) error {
-	var errs []error
-	hermesTargets, hermesErr := a.allManagedHermesTelegramTargets()
-	if hermesErr != nil {
-		errs = append(errs, hermesErr)
-	} else {
-		for _, target := range hermesTargets {
-			if err := a.cleanupHermesTelegramTarget(target); err != nil {
-				errs = append(errs, fmt.Errorf("清理 Hermes Telegram 目标 %s 失败：%w", canonicalTelegramTargetName(target), err))
-			}
-		}
+	plan, err := a.planTelegramRelease(st)
+	if err != nil {
+		return err
 	}
-	openClawTargets, openClawErr := a.allManagedOpenClawTargets()
-	if openClawErr != nil {
-		errs = append(errs, openClawErr)
-	}
-	processedOpenClawUsers := map[string]bool{}
-	for _, target := range openClawTargets {
-		if processedOpenClawUsers[target.User] {
-			continue
-		}
-		processedOpenClawUsers[target.User] = true
-		if _, err := a.cleanupManagedOpenClawTargets(target, true); err != nil {
-			errs = append(errs, fmt.Errorf("清理用户 %s 的 OpenClaw Telegram 代理失败：%w", target.User, err))
-		}
-	}
-	if err := a.cleanupLegacyTelegramTargets(st, map[string]bool{}, map[string]bool{}); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return a.restoreTelegramPlan(st, plan)
 }
 
-func (a *App) cleanupManagedOpenClawTargets(trigger systemdTargetName, allowShared bool) ([]systemdTargetName, error) {
+func (a *App) cleanupManagedOpenClawTargets(trigger systemdTargetName) ([]systemdTargetName, error) {
 	targets, err := a.managedOpenClawTargets(trigger)
 	if err != nil || len(targets) == 0 {
 		return targets, err
-	}
-	if !allowShared && len(targets) > 1 {
-		return targets, fmt.Errorf("用户 %s 有多个 OpenClaw 服务共享同一配置，差集清理必须保留到完整关闭场景", trigger.User)
 	}
 	reloadPlans := map[string]*openClawTelegramReloadPlan{}
 	for _, target := range targets {
@@ -581,7 +498,7 @@ func (a *App) cleanupManagedOpenClawTargets(trigger systemdTargetName, allowShar
 			}
 			return targets, fmt.Errorf("重新加载用户 %s 的 systemd 配置前身份校验失败：%w", trigger.User, identityErr)
 		}
-		// Match the apply path: the runtime validator reads unit files from disk,
+		// The runtime validator reads unit files from disk,
 		// so reload the user manager before restarting and committing restoration.
 		// Otherwise systemd could execute an older cached unit than the one checked
 		// below. A reload failure leaves the restoring journal for the next replay.
@@ -626,7 +543,7 @@ func (a *App) cleanupManagedOpenClawTargets(trigger systemdTargetName, allowShar
 	return targets, nil
 }
 
-func (a *App) cleanupStaleTelegramOwnership(st *Store, plan *telegramPlan, ready map[string]bool) error {
+func (a *App) releaseTelegramOwnership(st *Store, plan *telegramPlan) error {
 	if plan == nil {
 		return fmt.Errorf("电报代理清理缺少明确授权计划")
 	}
@@ -640,33 +557,16 @@ func (a *App) cleanupStaleTelegramOwnership(st *Store, plan *telegramPlan, ready
 				continue
 			}
 			processedUsers[target.User] = true
-			if _, err := a.cleanupManagedOpenClawTargets(target, true); err != nil {
+			if _, err := a.cleanupManagedOpenClawTargets(target); err != nil {
 				errs = append(errs, fmt.Errorf("退管 OpenClaw Telegram 目标 %s 失败：%w", key, err))
 			}
 		} else if err := a.cleanupHermesTelegramTarget(target); err != nil {
 			errs = append(errs, fmt.Errorf("退管 Hermes Telegram 目标 %s 失败：%w", key, err))
 		}
 	}
-	// Preserve every legacy record unless this plan explicitly authorizes its
-	// release, or its selected replacement has completed the required apply.
-	preserve, handoffReady := map[string]bool{}, map[string]bool{}
-	if st != nil {
-		for _, key := range st.TelegramTargets {
-			if target, err := parseSystemdTargetName(key); err == nil {
-				preserve[canonicalTelegramTargetName(target)] = true
-			}
-		}
-	}
-	for _, target := range plan.legacyReleases {
-		preserve[canonicalTelegramTargetName(target)] = false
-	}
-	for _, target := range plan.legacyHandoffs {
-		key := canonicalTelegramTargetName(target)
-		handoffReady[key] = ready[key]
-	}
 	legacyStore := cloneStore(st)
 	legacyStore.RuntimeConfig = plan.observed.legacyRuntime
-	if err := a.cleanupLegacyTelegramTargets(legacyStore, preserve, handoffReady); err != nil {
+	if err := a.cleanupLegacyTelegramTargets(legacyStore); err != nil {
 		errs = append(errs, err)
 	}
 	if st != nil {

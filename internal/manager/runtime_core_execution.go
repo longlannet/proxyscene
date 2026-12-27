@@ -56,7 +56,7 @@ var coreProcRoot = "/proc"
 func verifyCoreUnitLayout(a *App, unit []byte, identity localUserIdentity) error {
 	roots := []unitSearchRoot{}
 	for _, root := range coreUnitSearchRoots() {
-		roots = append(roots, unitSearchRoot{Path: root, Manage: true})
+		roots = append(roots, unitSearchRoot{Path: root})
 	}
 	path := coreUnitPath(a.cfg)
 	if len(unit) > 0 {

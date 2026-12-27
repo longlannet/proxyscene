@@ -178,39 +178,42 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
 
     def test_systemd_baselines_match_installer_pins_and_public_summary(self):
         canary = block("Disposable systemd and mirror install and baseline upgrade canaries", RELEASE_WORKFLOW)
-        versions = re.search(r"^versions=\(([^)]+)\)", canary, re.M)[1].split()
-        digests = re.search(r"^digests=\(([^)]+)\)", canary, re.M)[1].split()
-        self.assertEqual(len(versions), len(digests))
-        self.assertEqual(len(set(versions)), len(versions))
-        pins = dict(zip(versions, digests))
-        self.assertEqual(pins["v0.13.0"], "424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2")
-        self.assertEqual(pins["v0.14.0"], "67f3ddcec8786ff5adea0817cf80a982b5822ce878959a1133ac1c14fb0c8007")
-        self.assertEqual(pins["v0.15.0"], "5bfc3c9b5b2a8c35f2633f9f7b9da89cd213329d23d556206d1f4f1a692e2e8a")
-        # Run only the digest lookup, outside both container entry points.
-        script = Path(__file__).with_name("systemd-integration-test.sh").read_text()
-        lookup = script[:script.index("require_command() {")] + 'upgrade_baseline_identity "$1"\n'
-        for tag, digest in pins.items():
-            self.assertRegex(digest, r"^[a-f0-9]{64}$")
-            result = subprocess.run(["bash", "-c", lookup, "lookup", digest], env=self.environment,
+        self.assertIn("scripts/upgrade-baseline.json", canary)
+        pin = json.loads(Path(__file__).with_name("upgrade-baseline.json").read_text())
+        tag, digest = pin["tag"], pin["amd64_bundle_sha256"]
+        self.assertRegex(tag, r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertRegex(digest, r"^[a-f0-9]{64}$")
+        self.assertRegex(pin["commit"], r"^[a-f0-9]{40}$")
+        self.assertGreater(pin["release_id"], 0)
+        self.assertIn('sha256sum -c -', canary)
+        self.assertIn('--baseline-bundle "$old_bundle"', canary)
+        # Exercise only the pin check, never a container entry point.
+        script = Path(__file__).with_name("systemd-integration-test.sh")
+        lookup = script.read_text().split("require_command() {", 1)[0] + 'upgrade_baseline_identity "$1"\n'
+        lookup = lookup.replace('${BASH_SOURCE[0]}', '$0')
+        for given in (digest, "0" * 64, ""):
+            result = subprocess.run(["bash", "-c", lookup, str(script), given],
+                                    env={**self.environment, "PATH": "/usr/bin:/bin:/usr/local/bin"},
                                     text=True, capture_output=True, timeout=5)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.split()[0], tag)
-            if tag in ("v0.13.0", "v0.14.0", "v0.15.0"):
-                self.assertEqual(result.stdout.split()[1], "1.27.5")
+            if given == digest:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(), [tag, pin["go_version"]])
+            else:
+                self.assertNotEqual(result.returncode, 0)
 
         evidence = self.root / "proxyscene-systemd-canary-evidence"
         evidence.mkdir()
         for code in (None, 1, 0):
             if code is not None:
-                (evidence / "v0.13.0.json").write_text(json.dumps({"exit_code": code, "log": "fixture-private"}))
+                (evidence / (tag + ".json")).write_text(json.dumps({"exit_code": code, "log": "fixture-private"}))
             result = self.execute("Prepare minimal release canary summary", RELEASE_WORKFLOW)
             self.assertEqual(result.returncode, 0, result.stderr)
             summary = (self.root / "proxyscene-release-canary-summary.json").read_text()
             self.assertNotIn("fixture-private", summary)
             checks = [item for item in json.loads(summary)["checks"] if item["name"].startswith("systemd-baseline-")]
-            self.assertEqual([item["name"] for item in checks], ["systemd-baseline-" + tag for tag in versions])
-            check = checks[versions.index("v0.13.0")]
-            self.assertEqual(check, {"name": "systemd-baseline-v0.13.0", "executed": code is not None,
+            self.assertEqual([item["name"] for item in checks], ["systemd-baseline-" + tag])
+            check = checks[0]
+            self.assertEqual(check, {"name": "systemd-baseline-" + tag, "executed": code is not None,
                                      "passed": code == 0, "exit_code": code})
 
     def test_release_and_retry_use_the_same_worker_and_only_named_mirror_secrets(self):

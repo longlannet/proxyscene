@@ -195,7 +195,7 @@ func TestTelegramTypedResolverEvidenceRejectsChangedPreconditions(t *testing.T) 
 		if err := validateTelegramUnitResolution(before); !errors.Is(err, errTelegramUnitChanged) {
 			t.Fatalf("changed bytes accepted despite restored mtime: %v", err)
 		}
-		if _, err := readResolvedTelegramUnitContent(before, []unitSearchRoot{{Path: root, Manage: true}}); !errors.Is(err, errTelegramUnitChanged) {
+		if _, err := readResolvedTelegramUnitContent(before, []unitSearchRoot{{Path: root}}); !errors.Is(err, errTelegramUnitChanged) {
 			t.Fatalf("stale resolution read accepted: %v", err)
 		}
 	})
@@ -222,26 +222,7 @@ func TestTelegramDiscoveryRejectsMalformedClassification(t *testing.T) {
 			if _, err := classifyTelegramUnitContent(content); err == nil || strings.Contains(err.Error(), "SECRET") {
 				t.Fatalf("classification error missing or leaking values: %v", err)
 			}
-			root := t.TempDir()
-			path := filepath.Join(root, "previously-managed.service")
-			writeTestUnitFile(t, path, content)
-			if selected, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: root, Manage: true}}, ""); err == nil || len(selected) != 0 {
-				t.Fatalf("malformed unit became trusted exclusion: selected=%v err=%v", selected, err)
-			}
-			if related, err := telegramRelatedUnit(path, "previously-managed.service"); related || err == nil {
-				t.Fatalf("file classification swallowed error: related=%v err=%v", related, err)
-			}
 		})
-	}
-}
-
-func TestTelegramDiscoveryKeepsDanglingAliasFailureExplicit(t *testing.T) {
-	root := t.TempDir()
-	writeTestUnitFile(t, filepath.Join(root, "hermes-gateway.service"), "[Service]\nExecStart=/usr/bin/python -m hermes_cli.main gateway run\n")
-	symlinkTelegramUnitTest(t, "missing-timesync.service", filepath.Join(root, "dbus-org.freedesktop.timesync1.service"))
-	selected, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: root, Manage: true}}, "")
-	if err == nil || !strings.Contains(err.Error(), "别名目标不存在") {
-		t.Fatalf("unproven unrelated alias silently accepted: selected=%v err=%v", selected, err)
 	}
 }
 
@@ -250,7 +231,7 @@ func TestTelegramDropInDiscoveryRejectsUnresolvedAlias(t *testing.T) {
 	path := filepath.Join(root, "gateway.service")
 	writeTestUnitFile(t, path, "[Service]\n")
 	symlinkTelegramUnitTest(t, "missing.service", filepath.Join(root, "broken-alias.service"))
-	if _, err := readTelegramUnitContentWithDropIns(path, "gateway.service", []unitSearchRoot{{Path: root, Manage: true}}); err == nil {
+	if _, err := readTelegramUnitContentWithDropIns(path, "gateway.service", []unitSearchRoot{{Path: root}}); err == nil {
 		t.Fatal("alias enumeration silently omitted unresolved alias")
 	}
 }
@@ -260,8 +241,8 @@ func TestTelegramDiscoveryRespectsCanonicalMaskThroughAlias(t *testing.T) {
 	writeTestUnitFile(t, filepath.Join(low, "gateway.service"), "[Service]\nEnvironment=OPENCLAW_SERVICE_MARKER=openclaw OPENCLAW_SERVICE_KIND=gateway\n")
 	symlinkTelegramUnitTest(t, "/dev/null", filepath.Join(high, "gateway.service"))
 	symlinkTelegramUnitTest(t, filepath.Join(low, "gateway.service"), filepath.Join(high, "alias.service"))
-	if selected, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}, ""); err != nil || len(selected) != 0 {
-		t.Fatalf("canonical mask not honored through alias: selected=%v err=%v", selected, err)
+	if got := resolveTelegramUnitInRoots("alias.service", []string{high, low}); got.State != telegramUnitMasked {
+		t.Fatal("canonical mask not honored through alias")
 	}
 }
 
@@ -286,7 +267,7 @@ func TestTelegramTypedResolverSupportsLinkedParentDirectory(t *testing.T) {
 	if got.State != telegramUnitResolved || got.Path != fragment {
 		t.Fatalf("linked parent did not resolve: %+v", got)
 	}
-	content, err := readResolvedTelegramUnitContent(got, []unitSearchRoot{{Path: root, Manage: true}})
+	content, err := readResolvedTelegramUnitContent(got, []unitSearchRoot{{Path: root}})
 	if err != nil || !unitIsHermesGatewayExec(content) {
 		t.Fatalf("linked unit read failed: %v", err)
 	}

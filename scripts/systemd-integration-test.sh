@@ -6,14 +6,8 @@ umask 077
 readonly CONTAINER_IMAGE="debian:13@sha256:fac46bff2e02f51425b6e33b0e1169f55dfb053d83511ca28aa50c09fd5ed7a4"
 readonly CURRENT_CONTAINER_BUNDLE="/artifacts/current-amd64-bundle.tar.gz"
 readonly BASELINE_CONTAINER_BUNDLE="/artifacts/baseline-amd64-bundle.tar.gz"
-readonly V071_BUNDLE_SHA256="08a12e5716166c76095c54f6ea8227db8f623a719051479ceb7d6720c5c0da38"
-readonly V080_BUNDLE_SHA256="6f650d09dcb67d1f745b2e381e6358b2821253edea8b365415f9922e0bbe171a"
-readonly V092_BUNDLE_SHA256="0464e87cb15fbcfd6f967202d805f2d699952a5c12053b9392d1025d34368cdc"
-readonly V0110_BUNDLE_SHA256="2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab94643c0bcb4389a195"
-readonly V0123_BUNDLE_SHA256="6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc"
-readonly V0130_BUNDLE_SHA256="424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2"
-readonly V0140_BUNDLE_SHA256="67f3ddcec8786ff5adea0817cf80a982b5822ce878959a1133ac1c14fb0c8007"
-readonly V0150_BUNDLE_SHA256="5bfc3c9b5b2a8c35f2633f9f7b9da89cd213329d23d556206d1f4f1a692e2e8a"
+baseline_pin="$(dirname -- "${BASH_SOURCE[0]}")/upgrade-baseline.json"
+readonly baseline_pin
 readonly HERMES_USER=proxyscene-hermes-test
 readonly HERMES_HOME_DIR=/home/proxyscene-hermes-test/.hermes-layout
 readonly HERMES_PROJECT=/usr/local/lib/hermes-agent
@@ -33,17 +27,9 @@ fail() {
 # Bind both the baseline release and its installer contract to reviewed bytes.
 # The outer and inner phases call this independently before extracting a bundle.
 upgrade_baseline_identity() {
-  case "$1" in
-    "$V071_BUNDLE_SHA256") printf '%s\n' 'v0.7.1 1.22.12' ;;
-    "$V080_BUNDLE_SHA256") printf '%s\n' 'v0.8.0 1.26.5' ;;
-    "$V092_BUNDLE_SHA256") printf '%s\n' 'v0.9.2 1.27.1' ;;
-    "$V0110_BUNDLE_SHA256") printf '%s\n' 'v0.11.0 1.27.1' ;;
-    "$V0123_BUNDLE_SHA256") printf '%s\n' 'v0.12.3 1.27.1' ;;
-    "$V0130_BUNDLE_SHA256") printf '%s\n' 'v0.13.0 1.27.5' ;;
-    "$V0140_BUNDLE_SHA256") printf '%s\n' 'v0.14.0 1.27.5' ;;
-    "$V0150_BUNDLE_SHA256") printf '%s\n' 'v0.15.0 1.27.5' ;;
-    *) fail "unsupported upgrade baseline bundle SHA256: $1" ;;
-  esac
+  jq -er --arg digest "$1" '
+    select(.amd64_bundle_sha256 == $digest and (.amd64_bundle_sha256 | test("^[a-f0-9]{64}$")))
+    | [.tag, .go_version] | join(" ")' "$baseline_pin" || fail "unsupported upgrade baseline bundle SHA256"
 }
 
 require_command() {
@@ -334,29 +320,6 @@ assert_hermes_layout_runtime() {
     /run/proxyscene-integration-targets/hermes-layout.runtime >/dev/null
 }
 
-assert_hermes_layout_rejected() {
-  local label="$1" evidence_dir="$2" state_path="$3" expected_reason="$4"
-  local prior_count before after output
-  prior_count="$(target_start_count hermes-layout)"
-  before="$(sha256sum "$state_path" /opt/proxyscene/config.json \
-    /opt/proxyscene/telegram-proxy-journal.json \
-    /opt/proxyscene/telegram-proxy-journal.json.bak)"
-  output="$evidence_dir/hermes-layout-${label}.log"
-  expect_failure "Hermes unsafe $label" "$output" \
-    /usr/local/bin/proxyscene tg stop
-  assert_contains "$output" "$expected_reason" "Hermes unsafe $label rejection reason"
-  assert_not_contains "$output" 'canary-secret-token' "Hermes rejection redacted dotenv value"
-  after="$(sha256sum "$state_path" /opt/proxyscene/config.json \
-    /opt/proxyscene/telegram-proxy-journal.json \
-    /opt/proxyscene/telegram-proxy-journal.json.bak)"
-  assert_eq "$before" "$after" "Hermes unsafe $label preserved state/config/journal bytes"
-  assert_eq "$prior_count" "$(target_start_count hermes-layout)" \
-    "Hermes unsafe $label did not restart service"
-  assert_file "$HERMES_DROP_IN"
-  service_is_active hermes-gateway.service || fail "Hermes unsafe $label stopped service"
-  printf 'HERMES_LAYOUT_REJECTION_OK case=%s no_state_write ownership_retained no_restart\n' "$label"
-}
-
 install_telegram_clients() {
   local oc_user="$OC_USER" oc_uid oc_group
   log "start a system Hermes gateway and an OpenClaw gateway in a real user manager"
@@ -471,219 +434,6 @@ assert_telegram_clients_unchanged() {
     || fail "Telegram operation changed client files, ownership, service invocation or RPC history"
 }
 
-# This is the only tg on executed by the official v0.13.0 manager. Both
-# journals and the live application settings must survive the binary upgrade.
-enable_legacy_telegram() {
-  local old_state="$1" hermes_before openclaw_before journal_path
-  hermes_before="$(target_start_count hermes-layout)"
-  openclaw_before="$(target_start_count openclaw)"
-
-  env "PROXYSCENE_TG_SERVICES=hermes-gateway user:$OC_USER:openclaw-gateway" \
-    /usr/local/bin/proxyscene tg on
-  assert_json "$old_state" '.scene_enabled.telegram == true' "Telegram scene enabled"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "new Telegram ownership is not stored in legacy state"
-  assert_no_path /etc/openclaw-hermes-tg-proxy.env
-  assert_file \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  assert_contains \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf \
-    'Environment="TELEGRAM_PROXY=http://127.0.0.1:7892"' \
-    "Hermes direct Telegram proxy"
-  assert_contains \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf \
-    'Environment="HERMES_TELEGRAM_DISABLE_FALLBACK_IPS=1"' \
-    "Hermes fallback IP discovery disabled"
-  assert_no_path \
-    /etc/systemd/system/hermes-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf
-  assert_no_path \
-    "/home/$OC_USER/.config/systemd/user/openclaw-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf"
-  assert_no_path \
-    "/home/$OC_USER/.config/systemd/user/openclaw-gateway.service.d/90-proxyscene-telegram-proxy.conf"
-  for journal_path in \
-    /opt/proxyscene/telegram-proxy-journal.json \
-    /opt/proxyscene/telegram-proxy-journal.json.bak; do
-    assert_file "$journal_path"
-    assert_eq 600 "$(stat -c '%a' "$journal_path")" "Telegram journal mode"
-    assert_json "$journal_path" \
-      '.targets["hermes-gateway.service"].phase == "active"' \
-      "Hermes ownership journal active"
-  done
-  assert_json "$OC_CONFIG" \
-    '.channels.telegram.proxy == "http://127.0.0.1:7892" and .preserved.value == 7 and .channels.telegram.preserved == true' \
-    "OpenClaw proxy applied without collateral changes"
-  assert_file /opt/proxyscene/openclaw-proxy-journal.json
-  assert_eq 600 "$(stat -c '%a' /opt/proxyscene/openclaw-proxy-journal.json)" \
-    "OpenClaw journal mode"
-  jq -e --arg user "$OC_USER" '.users[$user].phase == "active"' \
-    /opt/proxyscene/openclaw-proxy-journal.json >/dev/null \
-    || fail "OpenClaw journal was not committed active"
-  wait_for "baseline Hermes restart" target_start_count_greater_than hermes-layout "$hermes_before"
-  wait_for "baseline OpenClaw restart" target_start_count_greater_than openclaw "$openclaw_before"
-  wait_for "baseline Hermes proxy and fallback guard" assert_hermes_layout_runtime \
-    "$HERMES_PROJECT" "$(id -u "$HERMES_USER")" "$HERMES_HOME_DIR" http://127.0.0.1:7892
-  assert_contains /run/proxyscene-integration-targets/openclaw.rpc-calls 'config.get' "baseline OpenClaw RPC"
-  assert_eq "$((openclaw_before + 1))" "$(target_start_count openclaw)" "baseline OpenClaw restart count"
-}
-
-verify_legacy_telegram_release() {
-  local test_root="$1" old_state="$2" fault_bin="$3" trusted_fault_bin=/usr/local/sbin/systemctl
-  local evidence_dir="$test_root" state_path="$old_state" system_project="$HERMES_PROJECT"
-  local service_user="$HERMES_USER" config_home="$HERMES_HOME_DIR" hermes_before failure_output mode
-
-  log "upgraded v0.13.0 clients require an explicit tg stop"
-  systemctl start -- proxyscene-restore.service
-  /usr/local/bin/proxyscene tg status > "$test_root/legacy-status.log"
-  assert_contains "$test_root/legacy-status.log" 'tg stop' "legacy migration shown in tg status"
-  for mode in on off; do
-    expect_failure "legacy clients block tg $mode" "$test_root/legacy-$mode.log" \
-      /usr/local/bin/proxyscene tg "$mode"
-    assert_contains "$test_root/legacy-$mode.log" 'tg stop' "legacy client release guidance"
-  done
-  assert_telegram_clients_unchanged "$test_root/legacy-clients"
-  assert_json "$old_state" '.scene_enabled.telegram == true' "legacy proxy still running"
-  wait_for "legacy Telegram HTTP listener" port_is_listening 7892
-  wait_for "legacy Telegram SOCKS listener" port_is_listening 7893
-
-  # Refuse to restart a live, previously managed service with unsafe settings.
-  mv -- "$config_home/config.yaml" "$test_root/hermes-config.yaml"
-  assert_hermes_layout_rejected queue-policy "$evidence_dir" "$state_path" drop_pending_on_cold_boot
-  mv -- "$test_root/hermes-config.yaml" "$config_home/config.yaml"
-  install -m 0600 /dev/stdin "$system_project/.env" <<'HERMES_UNSAFE_ENV'
-TELEGRAM_PROXY=http://canary-secret-token.invalid:9999
-HERMES_UNSAFE_ENV
-  assert_hermes_layout_rejected dotenv "$evidence_dir" "$state_path" TELEGRAM_PROXY
-  rm -- "$system_project/.env"
-  chmod 0777 "$system_project"
-  assert_hermes_layout_rejected writable-project "$evidence_dir" "$state_path" "$system_project"
-  chmod 0755 "$system_project"
-  chown "$service_user:$service_user" "$system_project"
-  assert_hermes_layout_rejected wrong-owner "$evidence_dir" "$state_path" "$system_project"
-  chown root:root "$system_project"
-  mv -- "$system_project" "${system_project}.canary-hidden"
-  assert_hermes_layout_rejected missing-project "$evidence_dir" "$state_path" "$system_project"
-  mv -- "${system_project}.canary-hidden" "$system_project"
-  ln -s -- "$config_home/.env" "$system_project/.env"
-  assert_hermes_layout_rejected linked-dotenv "$evidence_dir" "$state_path" '.env'
-  rm -- "$system_project/.env"
-  mkfifo -m 0600 "$system_project/.env"
-  assert_hermes_layout_rejected fifo-dotenv "$evidence_dir" "$state_path" '.env'
-  rm -- "$system_project/.env"
-  chmod 0775 "$system_project/.hermes-runtime/python"
-  assert_hermes_layout_rejected writable-uv-alias-parent "$evidence_dir" "$state_path" \
-    "$system_project/venv/bin/python"
-  chmod 0755 "$system_project/.hermes-runtime/python"
-  chown -h "$service_user:$service_user" \
-    "$system_project/.hermes-runtime/python/cpython-current-linux-x86_64-gnu"
-  assert_hermes_layout_rejected foreign-uv-alias "$evidence_dir" "$state_path" \
-    "$system_project/venv/bin/python"
-  chown -h root:root "$system_project/.hermes-runtime/python/cpython-current-linux-x86_64-gnu"
-
-  hermes_before="$(target_start_count hermes-layout)"
-  rm -f /run/proxyscene-telegram-reload-crash
-  failure_output="$test_root/telegram-reload-crash.log"
-  # User systemd commands run as their persisted UID; the shared helper must
-  # be traversable by that UID instead of living below the root-only fixture.
-  assert_no_path "$trusted_fault_bin"
-  install -m 0755 "$fault_bin" "$trusted_fault_bin"
-  expect_failure "Telegram cleanup crash after unlink" "$failure_output" \
-    env \
-      PROXYSCENE_FAULT_MODE=kill-daemon-reload \
-      PROXYSCENE_FAULT_MARKER=/run/proxyscene-telegram-reload-crash \
-      /usr/local/bin/proxyscene tg stop
-  rm -f -- "$trusted_fault_bin"
-  if [[ ! -f /run/proxyscene-telegram-reload-crash ]]; then
-    cat -- "$failure_output" >&2
-    fail "Telegram cleanup did not reach the crash injection point"
-  fi
-  assert_json "$old_state" '.scene_enabled.telegram == true' \
-    "crashed Telegram cleanup left durable enabled state"
-  assert_no_path /etc/openclaw-hermes-tg-proxy.env
-  assert_no_path \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  assert_json /opt/proxyscene/telegram-proxy-journal.json \
-    '.targets["hermes-gateway.service"].phase == "restoring"' \
-    "crashed Hermes cleanup retained restoring ownership"
-  assert_json "$OC_CONFIG" \
-    '.channels.telegram.proxy == "http://127.0.0.1:7892"' \
-    "OpenClaw ownership survived earlier Hermes cleanup crash"
-
-  assert_file /opt/proxyscene/runtime-transition.json
-  expect_failure "Telegram mutation while recovery is pending" "$test_root/telegram-pending.log" \
-    /usr/local/bin/proxyscene tg stop
-  /usr/local/bin/proxyscene recover
-  assert_no_path /opt/proxyscene/runtime-transition.json
-  assert_json "$old_state" '.scene_enabled.telegram == true' "Telegram recovery compensated to enabled scene"
-  assert_file /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  wait_for "Hermes compensation restart" target_start_count_greater_than hermes-layout "$hermes_before"
-  hermes_before="$(target_start_count hermes-layout)"
-  /usr/local/bin/proxyscene tg stop
-  assert_json "$old_state" '.scene_enabled.telegram == false' "Telegram retry disabled scene"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "Telegram retry retained an empty legacy target list"
-  assert_no_path /etc/openclaw-hermes-tg-proxy.env
-  assert_no_path \
-    /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf
-  assert_json /opt/proxyscene/telegram-proxy-journal.json \
-    '.targets | length == 0' "Telegram retry cleared Hermes ownership"
-  assert_json /opt/proxyscene/telegram-proxy-journal.json.bak \
-    '.targets | length == 0' "Telegram retry cleared Hermes backup ownership"
-  assert_json "$OC_CONFIG" \
-    '(.channels.telegram | has("proxy")) and .channels.telegram.proxy == null and .preserved.value == 7 and .channels.telegram.preserved == true' \
-    "OpenClaw null proxy restored"
-  jq -e --arg user "$OC_USER" '.users | has($user) | not' \
-    /opt/proxyscene/openclaw-proxy-journal.json >/dev/null \
-    || fail "OpenClaw journal ownership remained after successful restore"
-  wait_for "Hermes reconciliation restart after missing drop-in" \
-    target_start_count_greater_than hermes-layout "$hermes_before"
-  assert_json /opt/proxyscene/config.json \
-    '[.inbounds[] | select(.tag == "telegram-http" or .tag == "telegram-socks")] | length == 0' \
-    "Telegram inbounds removed"
-  wait_for "removed Telegram HTTP listener" port_is_not_listening 7892
-  wait_for "removed Telegram SOCKS listener" port_is_not_listening 7893
-
-  wait_for "released system Hermes" assert_hermes_layout_runtime \
-    "$HERMES_PROJECT" "$(id -u "$HERMES_USER")" "$HERMES_HOME_DIR" ''
-  printf 'LEGACY_TELEGRAM_RELEASE_VERIFIED baseline=v0.13.0 explicit_stop=1 crash_recovered=1 clients_restored=1\n'
-}
-
-verify_legacy_telegram_files() {
-  local test_root="$1" old_state="$2" legacy_drop_in legacy_env legacy_state_tmp hermes_before
-  log "legacy Telegram files require exact Store ownership evidence"
-  legacy_drop_in=/etc/systemd/system/hermes-gateway.service.d/10-openclaw-hermes-telegram-proxy.conf
-  legacy_env=/etc/openclaw-hermes-tg-proxy.env
-  install -d -m 0755 "$(dirname "$legacy_drop_in")"
-  install -m 0644 /dev/stdin "$legacy_drop_in" <<'LEGACY_DROP_IN'
-[Service]
-EnvironmentFile=-/etc/openclaw-hermes-tg-proxy.env
-LEGACY_DROP_IN
-  install -m 0600 /dev/stdin "$legacy_env" <<'LEGACY_ENV'
-# 由 proxyscene 管理
-TELEGRAM_PROXY=http://127.0.0.1:7892
-LEGACY_ENV
-
-  /usr/local/bin/proxyscene tg stop
-  assert_file "$legacy_drop_in"
-  assert_file "$legacy_env"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "legacy Telegram files retained without ownership evidence"
-
-  legacy_state_tmp="$test_root/state-with-legacy-target.json"
-  jq '.telegram_targets = ["hermes-gateway.service"]' "$old_state" > "$legacy_state_tmp"
-  install -o root -g root -m 0600 "$legacy_state_tmp" "$old_state"
-  hermes_before="$(target_start_count hermes-layout)"
-  /usr/local/bin/proxyscene tg stop
-  wait_for "legacy release restarted Hermes" target_start_count_greater_than hermes-layout "$hermes_before"
-  wait_for "legacy release cleared the proxy" assert_hermes_layout_runtime \
-    "$HERMES_PROJECT" "$(id -u "$HERMES_USER")" "$HERMES_HOME_DIR" ''
-  assert_no_path "$legacy_drop_in"
-  assert_contains "$legacy_env" 'TELEGRAM_PROXY=http://127.0.0.1:7892' \
-    "shared legacy Telegram env retained after exact migration"
-  assert_json "$old_state" '.telegram_targets | length == 0' \
-    "exact legacy Telegram ownership evidence cleared"
-  rm -f -- "$legacy_env"
-}
-
 assert_core_process_loaded() {
   local label="$1" pid actual
   pid="$(systemctl show --property=MainPID --value proxyscene.service)"
@@ -782,7 +532,10 @@ runtime_transaction_canary() {
 node_dns_canary() {
   local test_root="$1" state="$2" cfg=/opt/proxyscene/config.json
   local manager=/usr/local/bin/proxyscene before domain_id
-  log "v0.15.0 retains system DNS until explicit opt-in and restores both routes"
+  log "upgrade retains opt-in DNS and restores both routes"
+  assert_json "$state" '.runtime_config.node_dns == true' "upgrade retained DNS preference"
+  cmp -- "$test_root/dns-before-upgrade.json" "$cfg" || fail "upgrade changed the opt-in DNS path"
+  "$manager" dns off
   domain_id="$(jq -er '.scene_nodes.telegram' "$state")"
   before="$(sha256_file "$state")"
   "$manager" dns status > "$test_root/dns-status.log"
@@ -825,7 +578,7 @@ node_dns_canary() {
   "$manager" node follow telegram
   "$manager" node remove "$domain_id"
   assert_json "$state" '(.nodes | length == 1) and (.scene_nodes | length == 0)' "original IP node retained"
-  printf 'NODE_DNS_VERIFIED baseline=v0.15.0 default_off=1 cli=1 menu=1 restored=1 system_dns_unchanged=1\n'
+  printf 'NODE_DNS_VERIFIED opt_in_retained=1 cli=1 menu=1 restored=1 system_dns_unchanged=1\n'
 }
 
 failover_canary() {
@@ -994,10 +747,13 @@ subscription_replacement_canary() {
   invocation="$(systemctl show --property=InvocationID --value proxyscene.service)"
   config_sha="$(sha256_file /opt/proxyscene/config.json)"
   receipt_sha="$(sha256_file /opt/proxyscene/core-loaded.json)"
-  jq -S 'del(.generation)' "$state" > "$snapshot/replacement-state.json"
+  cp -- "$state" "$snapshot/replacement-state.json"
+  local stat_before
+  stat_before="$(stat -c '%i:%y' "$state" "$state.bak")"
   env PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1 PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 \
     PROXYSCENE_GLOBAL_HTTP_PORT=17999 /usr/local/bin/proxyscene subscription update --all
-  jq -S 'del(.generation)' "$state" > "$snapshot/replacement-state-after.json"
+  cp -- "$state" "$snapshot/replacement-state-after.json"
+  assert_eq "$stat_before" "$(stat -c '%i:%y' "$state" "$state.bak")" "identical refresh skipped both writes"
   cmp -- "$snapshot/replacement-state.json" "$snapshot/replacement-state-after.json" \
     || fail "identical subscription refresh changed replacement nodes or settings"
   assert_eq "$pid" "$(systemctl show --property=MainPID --value proxyscene.service)" "identical refresh retained core PID"
@@ -1005,6 +761,30 @@ subscription_replacement_canary() {
   assert_eq "$config_sha" "$(sha256_file /opt/proxyscene/config.json)" "identical refresh retained core config"
   assert_eq "$receipt_sha" "$(sha256_file /opt/proxyscene/core-loaded.json)" "identical refresh retained loaded receipt"
   assert_no_path /opt/proxyscene/runtime-transition.json
+
+  # A provider may encode plan information as ordinary links to its first
+  # endpoint. The subscription order, aliases and active route are independent.
+  local base
+  base="${first_url%%#*}"
+  printf '%s\n' "$base#%5Bvless%5D剩余流量:20%20GB" "$base#距离下次重置剩余:5%20天" \
+    "$base#套餐到期:2030-01-01" "$second_url" "$first_url" "$base#second-name" \
+    > "$test_root/subscription-fixture/nodes.txt"
+  env PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1 PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 \
+    /usr/local/bin/proxyscene subscription update --all > "$test_root/subscription-order.log"
+  assert_contains "$test_root/subscription-order.log" "剩余流量" "subscription notice shown separately"
+  jq -e --arg first "$first_url" --arg second "$second_url" --arg id "$replacement_id" \
+    '(.nodes | length)==3 and .nodes[0].raw_url==$second and .nodes[1].raw_url==$first
+     and .nodes[2].name=="second-name" and .nodes[1].id==$id and .default_node_id==$id
+     and .scene_nodes=={global:$id,dev:$id,telegram:$id}' "$state" >/dev/null \
+    || fail "subscription order, notices, alias or bindings incorrect"
+  assert_eq "$invocation" "$(systemctl show --property=InvocationID --value proxyscene.service)" "reordering kept the active connection"
+  cp -- "$state" "$snapshot/ordered-state.json"
+  printf '%s\n' "$base#剩余流量:20%20GB" > "$test_root/subscription-fixture/nodes.txt"
+  expect_failure "notice-only refresh" "$test_root/notices-only.log" \
+    env PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1 PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 \
+    /usr/local/bin/proxyscene subscription update --all
+  cmp -- "$snapshot/ordered-state.json" "$state" || fail "notice-only refresh replaced the subscription"
+  assert_eq "$invocation" "$(systemctl show --property=InvocationID --value proxyscene.service)" "invalid feed retained Xray"
 
   # Restore the original single endpoint through the public update path so all
   # later lifecycle canaries retain their existing network and scene fixture.
@@ -1102,6 +882,20 @@ telegram_listener_canary() {
   env PROXYSCENE_TEST_URL=http://127.0.0.1:17896/direct.txt \
     /usr/local/bin/proxyscene node use "$second_id" telegram
   assert_telegram_route "$test_root" "$state" 198.51.100.13
+  # The synthetic VLESS upstreams cannot serve the loopback fixture. A
+  # successful check would imply that a direct connection masked the failure.
+  log "diagnostics use the installed listeners and report unavailable proxies"
+  expect_failure "isolated Telegram check" "$test_root/check-telegram.log" \
+    env PROXYSCENE_TG_HTTP_PORT=27892 PROXYSCENE_TEST_URL=http://127.0.0.1:17896/direct.txt \
+    /usr/local/bin/proxyscene test telegram
+  assert_contains "$test_root/check-telegram.log" "HTTP 入口 7892" "saved Telegram port"
+  assert_not_contains "$test_root/check-telegram.log" "HTTP 入口 17890" "no global fallback"
+  assert_not_contains "$test_root/check-telegram.log" "HTTP 入口 7891" "no development fallback"
+  expect_failure "all active proxy checks" "$test_root/check-all.log" \
+    env PROXYSCENE_TEST_URL=http://127.0.0.1:17896/direct.txt /usr/local/bin/proxyscene test all
+  assert_contains "$test_root/check-all.log" "HTTP 入口 17890" "stored global port"
+  assert_contains "$test_root/check-all.log" "HTTP 入口 7891" "stored development port"
+  assert_contains "$test_root/check-all.log" "HTTP 入口 7892" "stored Telegram port"
   restore_telegram_core
   assert_telegram_route "$test_root" "$state" 198.51.100.13
   /usr/local/bin/proxyscene tg off
@@ -1253,7 +1047,7 @@ inside_container() {
   local rollback_test_root rollback_output tampered_dir tamper_output
   local old_manager_sha old_state old_version custom_port node_url upgraded_global_port
   local baseline_identity baseline_version baseline_go_version
-  local upgrade_pid upgrade_invocation upgrade_executable legacy_snapshot path snapshot_name
+  local upgrade_invocation
   local failure_output global_profile_original global_profile_concurrent global_apt_original
   local subscription_url journal_path expected_nodes=1
   local -a fault_env
@@ -1409,17 +1203,6 @@ if [[ ! -e "$marker" ]]; then
         exit 93
       fi
       ;;
-    kill-daemon-reload)
-      if [[ "$#" -eq 1 && "$1" == "daemon-reload" ]] && \
-        [[ ! -e /etc/systemd/system/hermes-gateway.service.d/90-proxyscene-telegram-proxy.conf ]] && \
-        /usr/bin/jq -e \
-          '.targets["hermes-gateway.service"].phase == "restoring"' \
-          /opt/proxyscene/telegram-proxy-journal.json >/dev/null 2>&1; then
-        : > "$marker"
-        kill -KILL "$PPID"
-        exit 94
-      fi
-      ;;
   esac
 fi
 exec /usr/bin/systemctl "$@"
@@ -1473,13 +1256,8 @@ FAULT_SYSTEMCTL
   log "$baseline_version offline install with node and global scene"
   (
     cd "$old_dir"
-    case "$baseline_version" in
-      v0.7.1) ./install.sh --offline "$node_url" ;;
-      v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0|v0.15.0)
-        ./install.sh --offline
-        printf '%s\n' "$node_url" | /usr/local/bin/proxyscene node add --stdin
-        ;;
-    esac
+    ./install.sh --offline
+    printf '%s\n' "$node_url" | /usr/local/bin/proxyscene node add --stdin
   )
   old_state=/opt/proxyscene/state.json
   assert_eq "$old_manager_sha" "$(sha256_file /usr/local/bin/proxyscene)" \
@@ -1497,102 +1275,35 @@ FAULT_SYSTEMCTL
   assert_contains /etc/profile.d/proxyscene-global-proxy.sh ":${custom_port}" \
     "$baseline_version custom global port"
 
-  case "$baseline_version" in
-    v0.7.1)
-      assert_json "$old_state" '.runtime_config == null' "v0.7.1 has no persisted runtime configuration"
-      upgraded_global_port="$custom_port"
-      ;;
-    v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0|v0.15.0)
-      assert_json "$old_state" ".runtime_config.global_http_port == $custom_port" \
-        "$baseline_version custom global port persisted before upgrade"
-      upgraded_global_port="$custom_port"
-      ;;
-  esac
+  assert_json "$old_state" ".runtime_config.global_http_port == $custom_port" \
+    "$baseline_version custom global port persisted before upgrade"
+  upgraded_global_port="$custom_port"
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 || "$baseline_version" == v0.15.0 ]]; then
-    log "save a subscription through the official $baseline_version manager before upgrade"
-    install -d -m 0700 "$test_root/subscription-fixture"
-    printf '%s\n' "$node_url" > "$test_root/subscription-fixture/nodes.txt"
-    systemd-run --unit=proxyscene-subscription-fixture.service --property=Type=exec \
-      /usr/bin/python3 -m http.server --bind 127.0.0.1 --directory "$test_root/subscription-fixture" 17897
-    wait_for "local subscription fixture" port_is_listening 17897
-    subscription_url='http://127.0.0.1:17897/nodes.txt'
-    printf '%s\n' "$subscription_url" | env PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1 \
-      PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 /usr/local/bin/proxyscene node import --stdin
-    assert_json "$old_state" '.nodes | length == 1' "baseline subscription deduplicates the existing node"
-    assert_json "$old_state" '.subscriptions == ["http://127.0.0.1:17897/nodes.txt"]' "baseline saved subscription"
-    if [[ "$baseline_version" == v0.14.0 ]]; then
-      /usr/local/bin/proxyscene node use "$(jq -er .default_node_id "$old_state")" all
-      assert_json "$old_state" '(.scene_nodes | length == 3)' "legacy all pinned all three scenes"
-      /usr/local/bin/proxyscene tg on
-    fi
-    if [[ "$baseline_version" == v0.15.0 ]]; then
-      # Start the old core with one domain and one IP address. No request
-      # is sent through the domain route in this configuration-only test.
-      printf '%s\n' "${node_url/198.51.100.10/dns-canary.example.com}" | /usr/local/bin/proxyscene node add --stdin
-      expected_nodes=2
-      /usr/local/bin/proxyscene node use "$(jq -er '.nodes[1].id' "$old_state")" telegram
-      /usr/local/bin/proxyscene tg on
-      cp -- /opt/proxyscene/config.json "$test_root/dns-default.json"
-      sha256sum /etc/resolv.conf /etc/hosts > "$test_root/dns-system.sha256"
-    fi
-    if [[ "$baseline_version" == v0.13.0 ]]; then
-      install_telegram_clients
-      enable_legacy_telegram "$old_state"
-      telegram_clients_snapshot > "$test_root/legacy-clients"
-    fi
-    jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
-      "$old_state" > "$test_root/subscription-before-upgrade.json"
-  fi
+  log "save a subscription through the official $baseline_version manager before upgrade"
+  install -d -m 0700 "$test_root/subscription-fixture"
+  printf '%s\n' "$node_url" > "$test_root/subscription-fixture/nodes.txt"
+  systemd-run --unit=proxyscene-subscription-fixture.service --property=Type=exec \
+    /usr/bin/python3 -m http.server --bind 127.0.0.1 --directory "$test_root/subscription-fixture" 17897
+  wait_for "local subscription fixture" port_is_listening 17897
+  subscription_url='http://127.0.0.1:17897/nodes.txt'
+  printf '%s\n' "$subscription_url" | env PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1 \
+    PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 /usr/local/bin/proxyscene node import --stdin
+  assert_json "$old_state" '.nodes | length == 1' "baseline subscription deduplicates the existing node"
+  assert_json "$old_state" '.subscriptions == ["http://127.0.0.1:17897/nodes.txt"]' "baseline saved subscription"
+  # Start the old core with one domain and one IP address. No request
+  # is sent through the domain route in this configuration-only test.
+  printf '%s\n' "${node_url/198.51.100.10/dns-canary.example.com}" | /usr/local/bin/proxyscene node add --stdin
+  expected_nodes=2
+  /usr/local/bin/proxyscene node use "$(jq -er '.nodes[1].id' "$old_state")" telegram
+  /usr/local/bin/proxyscene tg on
+  cp -- /opt/proxyscene/config.json "$test_root/dns-default.json"
+  sha256sum /etc/resolv.conf /etc/hosts > "$test_root/dns-system.sha256"
+  /usr/local/bin/proxyscene dns on
+  cp -- /opt/proxyscene/config.json "$test_root/dns-before-upgrade.json"
+  jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
+    "$old_state" > "$test_root/subscription-before-upgrade.json"
 
-  upgrade_pid="$(systemctl show --property=MainPID --value proxyscene.service)"
   upgrade_invocation="$(systemctl show --property=InvocationID --value proxyscene.service)"
-  upgrade_executable="$(stat -Lc '%d:%i' "/proc/$upgrade_pid/exe")"
-  if [[ "$baseline_version" == v0.7.1 ]]; then
-    log "legacy state without RuntimeConfig refuses migration and retains active runtime"
-    legacy_snapshot="$test_root/legacy-before"
-    install -d -m 0700 "$legacy_snapshot"
-    for path in /opt/proxyscene/state.json /opt/proxyscene/state.json.bak \
-      /opt/proxyscene/config.json /etc/systemd/system/proxyscene.service \
-      /etc/systemd/system/proxyscene-restore.service \
-      /etc/profile.d/proxyscene-global-proxy.sh /etc/apt/apt.conf.d/99proxyscene-global-proxy; do
-      snapshot_name="${path//\//_}"
-      if [[ -e "$path" ]]; then
-        cp -p -- "$path" "$legacy_snapshot/$snapshot_name"
-      fi
-    done
-    # Binary installation commits independently; missing historical runtime
-    # evidence must stop manager initialization before touching live resources.
-    # shellcheck disable=SC2016
-    expect_failure "unsupported v0.7.1 runtime migration" "$test_root/legacy-refusal.log" \
-      bash -c 'cd "$1" && exec ./install.sh --offline' _ "$current_dir"
-    assert_contains "$test_root/legacy-refusal.log" '缺少 RuntimeConfig' "legacy refusal reason"
-    assert_eq "$current_manager_sha" "$(sha256_file /usr/local/bin/proxyscene)" "verified manager retained after refusal"
-    assert_eq "$current_xray_sha" "$(sha256_file /opt/proxyscene/xray)" "verified Xray retained after refusal"
-    for path in /opt/proxyscene/state.json /opt/proxyscene/state.json.bak \
-      /opt/proxyscene/config.json /etc/systemd/system/proxyscene.service \
-      /etc/systemd/system/proxyscene-restore.service \
-      /etc/profile.d/proxyscene-global-proxy.sh /etc/apt/apt.conf.d/99proxyscene-global-proxy; do
-      snapshot_name="${path//\//_}"
-      if [[ -e "$legacy_snapshot/$snapshot_name" ]]; then
-        cmp -- "$legacy_snapshot/$snapshot_name" "$path" || fail "legacy runtime changed: $path"
-        assert_eq "$(stat -c '%u:%g:%a' "$legacy_snapshot/$snapshot_name")" \
-          "$(stat -c '%u:%g:%a' "$path")" "legacy runtime metadata $path"
-      else
-        assert_no_path "$path"
-      fi
-    done
-    assert_eq "$upgrade_pid" "$(systemctl show --property=MainPID --value proxyscene.service)" "legacy process retained"
-    assert_eq "$upgrade_invocation" "$(systemctl show --property=InvocationID --value proxyscene.service)" "legacy invocation retained"
-    assert_eq "$upgrade_executable" "$(stat -Lc '%d:%i' "/proc/$upgrade_pid/exe")" "legacy executable retained"
-    wait_for "legacy custom listener after refusal" port_is_listening "$custom_port"
-    assert_no_path /opt/proxyscene/runtime-transition.json
-    assert_no_path /opt/proxyscene/global-proxy-journal.json
-    printf 'LEGACY_MIGRATION_REFUSAL_VERIFIED baseline=%s runtime_unchanged=1 binaries_committed=1\n' "$baseline_version"
-    cleanup_inside
-    trap - EXIT
-    return 0
-  fi
 
   # Simulate a pending runtime transaction without disturbing the old
   # process. The installer must refuse before touching the installed inodes.
@@ -1665,31 +1376,22 @@ FAULT_SYSTEMCTL
     ".inbounds[] | select(.tag == \"global-http\" and .port == $upgraded_global_port)" \
     "upgraded global inbound"
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 || "$baseline_version" == v0.15.0 ]]; then
-    jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
-      "$old_state" > "$test_root/subscription-after-upgrade.json"
-    cmp -- "$test_root/subscription-before-upgrade.json" "$test_root/subscription-after-upgrade.json" \
-      || fail "$baseline_version upgrade changed saved nodes, subscriptions or active runtime settings"
-    if [[ "$baseline_version" == v0.13.0 ]]; then
-      verify_legacy_telegram_release "$test_root" "$old_state" "$fault_bin"
-    fi
-    if [[ "$baseline_version" == v0.14.0 ]]; then
-      assert_json "$old_state" '.telegram_listener and .scene_enabled.telegram' "fixed listener survived upgrade"
-      assert_json /opt/proxyscene/config.json 'any(.outbounds[]; .tag == "proxy-telegram" and .settings.address == "198.51.100.10")' "retained TG proxy route"
-      wait_for "retained fixed TG port" port_is_listening 7892
-      /usr/local/bin/proxyscene node follow all
-      assert_json "$old_state" '(.scene_nodes | length == 0)' "restored all scene defaults"
-      /usr/local/bin/proxyscene tg stop
-      failover_canary "$old_state"
-    fi
-    if [[ "$baseline_version" == v0.15.0 ]]; then
-      node_dns_canary "$test_root" "$old_state"
-    fi
-    subscription_and_probe_canary "$test_root" "$old_state"
-    systemctl stop -- proxyscene-subscription-fixture.service
-    wait_for "stopped subscription fixture" port_is_not_listening 17897
-    printf 'SUBSCRIPTION_ACTIVE_GLOBAL_UPGRADE_VERIFIED baseline=%s\n' "$baseline_version"
-  fi
+  jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
+    "$old_state" > "$test_root/subscription-after-upgrade.json"
+  cmp -- "$test_root/subscription-before-upgrade.json" "$test_root/subscription-after-upgrade.json" \
+    || fail "$baseline_version upgrade changed saved nodes, subscriptions or active runtime settings"
+  assert_json "$old_state" '.telegram_listener and .scene_enabled.telegram' "fixed listener survived upgrade"
+  wait_for "retained fixed TG port" port_is_listening 7892
+  /usr/local/bin/proxyscene uninstall --help > "$test_root/uninstall-help.log"
+  expect_failure "unrecognized uninstall option" "$test_root/uninstall-invalid.log" \
+    /usr/local/bin/proxyscene uninstall --dry-run
+  service_is_active proxyscene.service || fail "help or invalid arguments stopped the core"
+  node_dns_canary "$test_root" "$old_state"
+  failover_canary "$old_state"
+  subscription_and_probe_canary "$test_root" "$old_state"
+  systemctl stop -- proxyscene-subscription-fixture.service
+  wait_for "stopped subscription fixture" port_is_not_listening 17897
+  printf 'SUBSCRIPTION_ACTIVE_GLOBAL_UPGRADE_VERIFIED baseline=%s\n' "$baseline_version"
 
   runtime_transaction_canary "$test_root" "$fault_bin" "$upgraded_global_port"
 
@@ -1838,16 +1540,10 @@ SECOND_GLOBAL_CONFIG
   wait_for "removed development HTTP listener" port_is_not_listening 7891
 
   assert_telegram_stopped "$old_state"
-  if [[ "$baseline_version" == v0.13.0 ]]; then
-    verify_legacy_telegram_files "$test_root" "$old_state"
-    # Model an operator configuring the two fixed endpoints after migration.
-    # Earlier baselines keep their original, unconfigured client fixtures.
-    printf '\ntelegram:\n  proxy_url: http://127.0.0.1:7892\n' >> "$HERMES_HOME_DIR/config.yaml"
-    jq '.channels.telegram.proxy = "socks5h://127.0.0.1:7893"' "$OC_CONFIG" > "$test_root/operator-openclaw.json"
-    install -o "$OC_USER" -g "$OC_USER" -m 0600 "$test_root/operator-openclaw.json" "$OC_CONFIG"
-  else
-    install_telegram_clients
-  fi
+  install_telegram_clients
+  printf '\ntelegram:\n  proxy_url: http://127.0.0.1:7892\n' >> "$HERMES_HOME_DIR/config.yaml"
+  jq '.channels.telegram.proxy = "socks5h://127.0.0.1:7893"' "$OC_CONFIG" > "$test_root/operator-openclaw.json"
+  install -o "$OC_USER" -g "$OC_USER" -m 0600 "$test_root/operator-openclaw.json" "$OC_CONFIG"
   telegram_clients_snapshot > "$test_root/fixed-clients"
   /usr/local/bin/proxyscene tg stop
   assert_telegram_clients_unchanged "$test_root/fixed-clients"
@@ -1892,9 +1588,7 @@ SECOND_GLOBAL_CONFIG
   wait_for "idle Xray before uninstall" service_is_inactive proxyscene.service
   assert_file /etc/systemd/system/proxyscene.service
   assert_file /etc/systemd/system/proxyscene-restore.service
-  if [[ "$baseline_version" == v0.14.0 ]]; then
-    /usr/local/bin/proxyscene failover on
-  fi
+  /usr/local/bin/proxyscene failover on
   rm -f /run/proxyscene-main-disable-fault
   failure_output="$test_root/uninstall-main-disable.log"
   expect_failure "uninstall with main-unit disable failure" "$failure_output" \
@@ -2024,6 +1718,8 @@ outer_main() {
     || fail "refusing to run: set PROXYSCENE_CONTAINER_TEST=1 explicitly"
   [[ ! -e /.dockerenv ]] || fail "outer phase must run on the Docker host"
   require_command docker
+  require_command jq
+  assert_trusted_input_file "$baseline_pin"
   require_command readlink
   require_command install
   require_command mktemp
@@ -2053,6 +1749,7 @@ outer_main() {
   trap 'exit 130' INT TERM HUP
   install -m 0444 "$current_bundle" "$OUTER_TEST_ROOT/current-amd64-bundle.tar.gz"
   install -m 0444 "$old_bundle" "$OUTER_TEST_ROOT/baseline-amd64-bundle.tar.gz"
+  install -m 0444 "$baseline_pin" "$OUTER_TEST_ROOT/upgrade-baseline.json"
   install -m 0555 "$script_path" "$OUTER_TEST_ROOT/systemd-integration-test.sh"
 
   log "starting isolated privileged Debian 13 systemd container"

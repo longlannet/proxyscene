@@ -39,18 +39,19 @@ const (
 )
 
 type Config struct {
-	NodeDNS              bool `json:",omitempty"`
-	CoreDir              string
-	ProxyHost            string
-	DevHTTPPort          int
-	TGHTTPPort           int
-	TGSocksPort          int
-	GlobalHTTPPort       int
-	GlobalSocksPort      int
-	InstallBin           string
-	SystemdService       string
-	RestoreService       string
-	XrayServiceUser      string
+	NodeDNS         bool `json:",omitempty"`
+	CoreDir         string
+	ProxyHost       string
+	DevHTTPPort     int
+	TGHTTPPort      int
+	TGSocksPort     int
+	GlobalHTTPPort  int
+	GlobalSocksPort int
+	InstallBin      string
+	SystemdService  string
+	RestoreService  string
+	XrayServiceUser string
+	// Historical settings are read from existing stores for safe release only.
 	TGTargetServices     []string
 	DevTargetUser        string
 	TestURL              string
@@ -63,7 +64,6 @@ type Config struct {
 const defaultTestURL = "https://www.google.com/generate_204"
 
 func DefaultConfig() Config {
-	const defaultTGTargets = "hermes-gateway user:root:hermes-gateway"
 	cfg := Config{
 		CoreDir:         envString("PROXYSCENE_MANAGER_DIR", "/opt/proxyscene"),
 		ProxyHost:       "127.0.0.1",
@@ -76,12 +76,6 @@ func DefaultConfig() Config {
 		SystemdService:  envString("PROXYSCENE_SYSTEMD_SERVICE_NAME", "proxyscene.service"),
 		RestoreService:  envString("PROXYSCENE_BOOT_RESTORE_SERVICE_NAME", "proxyscene-restore.service"),
 		XrayServiceUser: "proxyscene",
-		// 默认锚定规范的系统级 hermes 网关和 root 的用户级 hermes 网关；openclaw 网关、
-		// hermes 的 profile 实例、其它用户级单元都由精确自动发现覆盖（见 telegram_discovery.go）。
-		// applyTelegram 对不存在的目标会跳过注入（不生成 phantom drop-in），因此这里锚定
-		// root 用户级 hermes 不会在未安装时留下残留 drop-in。
-		TGTargetServices:     splitFields(defaultTGTargets),
-		ManageOpenClawConfig: true,
 	}
 
 	// An explicitly selected Google test URL also overrides the dev and TG defaults.
@@ -93,12 +87,7 @@ func DefaultConfig() Config {
 	cfg.GlobalHTTPPort, cfg.runtimeOverrides.GlobalHTTPPort = runtimePortEnv("PROXYSCENE_GLOBAL_HTTP_PORT", cfg.GlobalHTTPPort)
 	cfg.GlobalSocksPort, cfg.runtimeOverrides.GlobalSocksPort = runtimePortEnv("PROXYSCENE_GLOBAL_SOCKS_PORT", cfg.GlobalSocksPort)
 	cfg.XrayServiceUser, cfg.runtimeOverrides.XrayServiceUser = runtimeStringEnv("PROXYSCENE_SERVICE_USER", cfg.XrayServiceUser)
-	if raw, explicit := runtimeOptionalStringEnv("PROXYSCENE_TG_SERVICES", defaultTGTargets); explicit {
-		cfg.TGTargetServices = splitFields(raw)
-		cfg.runtimeOverrides.TGTargetServices = true
-	}
 	cfg.DevTargetUser, cfg.runtimeOverrides.DevTargetUser = runtimeOptionalStringEnv("PROXYSCENE_DEV_TARGET_USER", "")
-	cfg.ManageOpenClawConfig, cfg.runtimeOverrides.ManageOpenClawConfig = runtimeBoolEnv("PROXYSCENE_MANAGE_OPENCLAW_CONFIG", true)
 	cfg.AllowPublicBind, cfg.runtimeOverrides.AllowPublicBind = runtimeBoolEnv("PROXYSCENE_ALLOW_PUBLIC_BIND", false)
 	if cfg.runtimeOverrides.ProxyHost && net.ParseIP(cfg.ProxyHost) == nil {
 		warnInvalidRuntimeOverride("PROXYSCENE_HOST", cfg.ProxyHost)
@@ -114,16 +103,6 @@ func DefaultConfig() Config {
 		warnInvalidRuntimeOverride("PROXYSCENE_DEV_TARGET_USER", cfg.DevTargetUser)
 		cfg.DevTargetUser = ""
 		cfg.runtimeOverrides.DevTargetUser = false
-	}
-	if cfg.runtimeOverrides.TGTargetServices {
-		for _, target := range cfg.TGTargetServices {
-			if safeSystemdTargetName(target) != nil {
-				warnInvalidRuntimeOverride("PROXYSCENE_TG_SERVICES", strings.Join(cfg.TGTargetServices, " "))
-				cfg.TGTargetServices = splitFields(defaultTGTargets)
-				cfg.runtimeOverrides.TGTargetServices = false
-				break
-			}
-		}
 	}
 	return cfg
 }
@@ -184,12 +163,12 @@ func (c Config) ValidateRuntime() error {
 		return err
 	}
 	if len(c.TGTargetServices) > maxTelegramTargets {
-		return fmt.Errorf("PROXYSCENE_TG_SERVICES 目标数超过上限 %d", maxTelegramTargets)
+		return fmt.Errorf("旧版 Telegram 目标数超过上限 %d", maxTelegramTargets)
 	}
 	seenTargets := make(map[string]bool, len(c.TGTargetServices))
 	for _, svc := range c.TGTargetServices {
 		if svc == "" || seenTargets[svc] {
-			return fmt.Errorf("PROXYSCENE_TG_SERVICES 含空值或重复目标")
+			return fmt.Errorf("旧版 Telegram 目标含空值或重复目标")
 		}
 		if err := safeSystemdTargetName(svc); err != nil {
 			return err
@@ -228,24 +207,21 @@ type RuntimeConfig struct {
 }
 
 type runtimeConfigOverrideMask struct {
-	ProxyHost            bool
-	DevHTTPPort          bool
-	TGHTTPPort           bool
-	TGSocksPort          bool
-	GlobalHTTPPort       bool
-	GlobalSocksPort      bool
-	XrayServiceUser      bool
-	TGTargetServices     bool
-	DevTargetUser        bool
-	ManageOpenClawConfig bool
-	AllowPublicBind      bool
+	ProxyHost       bool
+	DevHTTPPort     bool
+	TGHTTPPort      bool
+	TGSocksPort     bool
+	GlobalHTTPPort  bool
+	GlobalSocksPort bool
+	XrayServiceUser bool
+	DevTargetUser   bool
+	AllowPublicBind bool
 }
 
 func (m runtimeConfigOverrideMask) any() bool {
 	return m.ProxyHost || m.DevHTTPPort || m.TGHTTPPort || m.TGSocksPort ||
 		m.GlobalHTTPPort || m.GlobalSocksPort || m.XrayServiceUser ||
-		m.TGTargetServices || m.DevTargetUser || m.ManageOpenClawConfig ||
-		m.AllowPublicBind
+		m.DevTargetUser || m.AllowPublicBind
 }
 
 func runtimeStringEnv(key, fallback string) (string, bool) {
@@ -360,14 +336,8 @@ func (c Config) applyRuntimeOverrides(from Config) Config {
 	if mask.XrayServiceUser {
 		c.XrayServiceUser = from.XrayServiceUser
 	}
-	if mask.TGTargetServices {
-		c.TGTargetServices = append([]string(nil), from.TGTargetServices...)
-	}
 	if mask.DevTargetUser {
 		c.DevTargetUser = from.DevTargetUser
-	}
-	if mask.ManageOpenClawConfig {
-		c.ManageOpenClawConfig = from.ManageOpenClawConfig
 	}
 	if mask.AllowPublicBind {
 		c.AllowPublicBind = from.AllowPublicBind

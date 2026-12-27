@@ -284,3 +284,78 @@ func TestMenuLastNodeRemovalPreviewClosesEveryScene(t *testing.T) {
 		t.Fatalf("last-node removal leaves selected/enabled scene: %+v", st)
 	}
 }
+
+func TestMenuNodeUsageDistinguishesSavedFromActive(t *testing.T) {
+	st := newStore()
+	st.Nodes = []Node{{ID: "first"}, {ID: "pinned"}}
+	st.SceneEnabled[SceneGlobal] = true
+	st.SceneNodes[SceneDev] = "pinned"
+	st.TelegramListener = true
+	labels := nodeUsage(st)
+	first := strings.Join(labels["first"], " ")
+	if !strings.Contains(first, "全局代理（已开启，跟随默认）") || !strings.Contains(first, "Telegram 出口（直连，跟随默认，节点未使用）") ||
+		!strings.Contains(strings.Join(labels["pinned"], " "), "开发代理（已关闭，单独指定，节点未使用）") {
+		t.Fatalf("misleading saved routes: %v", labels)
+	}
+	st.TelegramListener = false
+	if !strings.Contains(strings.Join(nodeUsage(st)["first"], " "), "Telegram 出口（已停止，跟随默认，节点未使用）") {
+		t.Fatal("stopped listener was presented as active")
+	}
+}
+
+func TestMenuNodeShortIDIndexResolvesNumericAndOverlappingPrefixes(t *testing.T) {
+	st := newStore()
+	for _, id := range []string{"00000002ABC", "a", "abcdefgh", "abcdefghM", "abcdefghN", "abcdefghMXYZ", "z123456789"} {
+		st.Nodes = append(st.Nodes, Node{ID: id})
+	}
+	ids := menuShortNodeIDs(st)
+	for _, n := range st.Nodes {
+		if got, err := menuResolveNode(st, ids[n.ID]); err != nil || got != n.ID {
+			t.Fatalf("short ID %q resolved to %q: %v", ids[n.ID], got, err)
+		}
+	}
+	if ids["z123456789"] != "z1234567" || ids["00000002ABC"] == "00000002" {
+		t.Fatal("index did not shorten ordinary IDs or avoid numeric ambiguity")
+	}
+}
+
+func TestNodeCommandRejectsExtraArgumentsBeforeMutation(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("command guard requires root")
+	}
+	a, st, calls := nodeMenuFixture(t, false)
+	for _, args := range [][]string{
+		{"list", "extra"}, {"rename", "backup"}, {"rename", "backup", "name", "suffix"},
+		{"rename", "backup", "--help"}, {"use", "--help"}, {"use", "backup", "   "},
+		{"remove", "--dry-run"}, {"test", "unknown"}, {"auto", "unknown"}, {"auto", ""},
+	} {
+		if err := a.nodeCommand(args); err == nil || !strings.Contains(err.Error(), "用法") {
+			t.Fatalf("command %v was not rejected: %v", args, err)
+		}
+	}
+	if *calls != 0 {
+		t.Fatal("malformed commands invoked the runtime")
+	}
+	assertSubscriptionStoreUnchanged(t, a, st)
+}
+
+func BenchmarkMenuShortNodeIDs(b *testing.B) {
+	for _, n := range []int{11, 500, 2048} {
+		b.Run(itoa(n), func(b *testing.B) {
+			st := newStore()
+			for range n {
+				st.Nodes = append(st.Nodes, Node{ID: newNodeID()})
+			}
+			ids := menuShortNodeIDs(st)
+			for _, node := range st.Nodes {
+				if id, err := menuResolveNode(st, ids[node.ID]); err != nil || id != node.ID {
+					b.Fatal("bad short id")
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = menuShortNodeIDs(st)
+			}
+		})
+	}
+}

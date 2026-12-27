@@ -68,7 +68,7 @@ func TestMenuSceneSummaryResolvesDefaultAndDedicatedNodes(t *testing.T) {
 	writeMenuSceneSummary(&output, st)
 	for _, want := range []string{
 		"全局代理：已开启；默认节点 [default]（跟随默认）",
-		"开发代理：已关闭；独立节点 [dedicated]（单独指定）",
+		"开发代理：已关闭；独立节点 [dedicated]（单独指定，节点未使用）",
 		"Telegram 出口：已停止；默认节点 [default]（跟随默认，节点未使用）",
 	} {
 		if !strings.Contains(output.String(), want) {

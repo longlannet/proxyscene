@@ -318,12 +318,13 @@ func TestReconcileSubscriptionsReplacementUsesSavedSourceOrder(t *testing.T) {
 	}
 }
 
-func TestReconcileSubscriptionsSelectionPrefersEquivalentKeeper(t *testing.T) {
+func TestReconcileSubscriptionsSelectionPrefersExactRowThenEquivalentAlias(t *testing.T) {
 	first := reconcileTestNode(t, "first", true, reconcileSourceA)
 	second := first
 	second.ID, second.RawURL = "second", first.RawURL+"#second"
 	st := reconcileTestStore(first, second)
 	st.SceneNodes[SceneTelegram] = second.ID
+	st.SpeedResults[first.ID] = SpeedResult{NodeID: first.ID, Success: true}
 	st.SpeedResults[second.ID] = SpeedResult{NodeID: second.ID, Success: true}
 	unrelated := reconcileTestNode(t, "unrelated-first-entry", false)
 	changes, err := reconcileSubscriptions(st, []preparedSubscription{
@@ -332,10 +333,10 @@ func TestReconcileSubscriptionsSelectionPrefersEquivalentKeeper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Nodes) != 2 || st.findNode(second.ID) != nil || st.DefaultNodeID != first.ID || st.SceneNodes[SceneTelegram] != first.ID || changes.Reselected != 1 {
+	if len(st.Nodes) != 2 || st.findNode(first.ID) != nil || st.DefaultNodeID != second.ID || st.SceneNodes[SceneTelegram] != second.ID || changes.Reselected != 1 {
 		t.Fatalf("duplicate selection did not migrate to equivalent keeper: changes=%+v bindings=%+v", changes, st.SceneNodes)
 	}
-	if _, exists := st.SpeedResults[second.ID]; exists {
+	if _, exists := st.SpeedResults[first.ID]; exists || !st.SpeedResults[second.ID].Success {
 		t.Fatal("removed equivalent duplicate left speed data")
 	}
 }

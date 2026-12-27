@@ -23,6 +23,18 @@ func (a *App) Run(args []string) (err error) {
 			err = nil
 		}
 	}()
+	// Reject unexpected flags before even looking at the installation. In
+	// particular "uninstall --help" must never start the uninstall transaction.
+	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+		a.help()
+		return nil
+	}
+	if len(args) > 1 {
+		switch args[0] {
+		case "status", "recover", "boot-restore", "uninstall", "version", "--version", "-v", "help", "-h", "--help":
+			return fmt.Errorf("用法：proxyscene %s（不接受其他参数）", args[0])
+		}
+	}
 	if err := a.cfg.ValidateLocators(); err != nil {
 		return err
 	}
@@ -49,7 +61,7 @@ func (a *App) Run(args []string) (err error) {
 	case "dns":
 		return a.dnsCommand(args[1:])
 	case "test":
-		return a.testProxy()
+		return a.testProxy(args[1:])
 	case "failover":
 		return a.failoverCommand(args[1:])
 	case "boot-restore":
@@ -89,17 +101,17 @@ func (a *App) help() {
 	fmt.Println("  proxyscene subscription replace <序号或ID> --stdin  从标准输入更换订阅链接并更新")
 	fmt.Println("  proxyscene subscription remove <序号或ID>  取消订阅并保留节点")
 	fmt.Println("  proxyscene subscription adopt <序号或ID> <节点ID...>  关联旧节点到订阅")
-	fmt.Println("  proxyscene node rename '节点ID' '新备注'")
+	fmt.Println("  proxyscene node rename '节点ID' [--] '新备注'")
 	fmt.Println("  proxyscene node remove '节点ID'      删除节点（别名：delete）")
 	fmt.Println("  proxyscene node remove --all         删除全部节点并关闭依赖节点的代理（保留订阅和已选的 TG 直连）")
-	fmt.Println("  proxyscene node test [范围]         按场景测试节点，默认 Google，开发 GitHub 和 npm，电报 Telegram API")
+	fmt.Println("  proxyscene node test [范围]         默认按已启用且跟随默认节点的场景测速，没有跟随者时测 Google")
 	fmt.Println("  proxyscene node follow global|dev|telegram|all   恢复跟随默认节点")
 	fmt.Println("  proxyscene failover on|off|status|check   默认节点故障切换，默认关闭，check 立即执行一轮")
 	fmt.Println("  proxyscene node auto [范围]         按代理请求延迟自动选用可用节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
 	fmt.Println("  proxyscene node use '节点ID' [范围] 使用指定节点；范围可为 默认(default)/全局(global)/开发(dev)/电报(telegram)/全部(all)")
 	fmt.Println("  use 和 auto 的 all 会清除所有单独绑定，default 保留单独绑定")
 	fmt.Println("  proxyscene dns on|off|status       节点独立解析（直连 Google 和 Cloudflare，默认关闭）")
-	fmt.Println("  proxyscene test                    核对全局节点并分项检测 DNS 与全局 HTTP 入口")
+	fmt.Println("  proxyscene test [global|dev|telegram|all]  核对 DNS 和实际 HTTP 入口，省略时只测全局")
 	fmt.Println("  proxyscene status                  查看状态")
 	fmt.Println("  proxyscene update --check           检查程序新版本和更新说明")
 	fmt.Println("  proxyscene update [--yes] [--source github|mirror]  升级程序")
@@ -175,6 +187,9 @@ func parseInstallArgs(args []string) (raw string, promptNode bool, err error) {
 	for _, arg := range args {
 		switch arg {
 		case "--skip-node", "--no-node":
+			if !promptNode {
+				return "", false, fmt.Errorf("初始化选项重复，请只指定一次 --skip-node")
+			}
 			promptNode = false
 		default:
 			if strings.HasPrefix(arg, "-") {

@@ -6,7 +6,7 @@ proxyscene 正式发布默认同时包含 GitHub 和 `https://dl.ll.cd/proxyscen
 
 1. 在 `main` 的目标提交准备 `docs/releases/<tag>.md`，确认 CI 通过、仓库已启用不可变发布、`PROXYSCENE_RELEASE_MIRROR_CONFIGURED=true`。从 `main` 启动 `Release`，输入新的稳定版本 `vMAJOR.MINOR.PATCH`。让工作流创建 tag。
 2. 构建开始时，`scripts/release_preflight.py` 核对 GitHub Latest 为公开的不可变稳定版，tag 直接指向 commit。镜像 `latest.json` 的 `version`、`tag`、`base_url`、`commit`、`release_id`、`published_at` 必须与这一版本的预期身份完全一致。候选版本按三个整数比较，必须严格高于两端当前版本，且不能占用已有 tag 或 Release。任一端不可读或不一致都会阻止发布。
-3. 只读构建任务执行测试和漏洞检查，在两个独立目录构建 amd64、arm64、386、armv7，逐字节比较并校验产物。隔离的 systemd 演练覆盖 v0.8.0、v0.9.2、v0.11.0、v0.12.3 升级及 v0.7.1 缺少历史配置时的安全拒绝。另用 v0.11.0 在隔离镜像中演练自更新。Actions 保留 `release-set` 和 `release-notes` 各 7 天。
+3. 只读构建任务执行测试和漏洞检查，在两个独立目录构建四种架构，逐字节比较并校验。以 `scripts/upgrade-baseline.json` 固定的上一稳定版执行 systemd 升级及隔离镜像自更新，覆盖新安装、运行中升级和故障恢复。更新基线时一起核对版本号、提交、发布 ID、Go 版本和 amd64 整合包的 SHA256。Actions 保留资产和说明 7 天。
 4. 构建通过后，`mirror-preflight` 使用 `release-mirror` 环境核对固定的 SSH 主机密钥并以专用密钥认证。它不发送远程命令，不执行 `sync` 或 `promote`，不写入镜像。接着 `release-preflight` 再次执行第 2 步。
 5. 仅 `publish` 有 `contents: write`。它复核 `main`、目标 tag 和 Release 是否可用、资产校验清单，创建草稿并上传资产和说明，最后公开并标记为 Latest。只读 `verify` 检查公开 tag、commit、稳定版和不可变状态、Latest、正文及全部资产的 GitHub 摘要、下载字节和 `checksums.txt`。
 6. `verify` 成功后，`mirror-publish.yml` 才进入同步模式，独立从 GitHub 校验并下载完整的 11 项资产。专用 SSH 接收端执行 `proxyscene-mirror sync TAG`，由服务器自行从 GitHub 获取同一发布，在私有暂存目录校验并以不覆盖的原子重命名提交完整版本目录。另原子发布 `metadata/<tag>.json`，包含版本身份、说明、11 项资产的大小和 SHA256，格式为 `schema_version=1`。

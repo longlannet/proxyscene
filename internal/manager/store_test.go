@@ -153,8 +153,8 @@ func TestLoadStoreRuntimeResolutionAndBootPrecedence(t *testing.T) {
 	if normal.cfg.ProxyHost != storedCfg.ProxyHost || normal.cfg.DevHTTPPort != 28091 {
 		t.Fatalf("ordinary resolution mismatch: %+v", normal.cfg)
 	}
-	if normal.cfg.DevTargetUser != "" || len(normal.cfg.TGTargetServices) != 0 {
-		t.Fatalf("explicit empty overrides were lost: %+v", normal.cfg)
+	if normal.cfg.DevTargetUser != "" || len(normal.cfg.TGTargetServices) != 1 {
+		t.Fatalf("dev override lost or retired TG setting changed the saved baseline: %+v", normal.cfg)
 	}
 	if !runtimeConfigsEqual(loaded.RuntimeConfig, stored.RuntimeConfig) {
 		t.Fatal("load must not mutate the persisted baseline before a successful transaction")
@@ -854,38 +854,6 @@ func TestELFMachineMatchesRuntime(t *testing.T) {
 	}
 	if elfMachineMatchesRuntime(elf.EM_NONE) {
 		t.Fatalf("EM_NONE accepted")
-	}
-}
-
-func TestWriteCheckedXrayConfigRemovesRejectedTemporaryFile(t *testing.T) {
-	a := testApp(t)
-	if err := os.WriteFile(a.cfg.XrayBin(), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	st := newStore()
-	if _, err := a.addNode(st, "trojan://secret@example.com:443", "", "default"); err != nil {
-		t.Fatal(err)
-	}
-	st.SceneEnabled[SceneGlobal] = true
-	if err := a.writeCheckedXrayConfig(st); err == nil {
-		t.Fatalf("expected Xray validation failure")
-	}
-	if _, err := os.Stat(a.cfg.XrayConfig() + ".new"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("rejected temporary config remains: %v", err)
-	}
-}
-
-func TestRemoveXrayTempConfigReportsCleanupFailure(t *testing.T) {
-	a := testApp(t)
-	path := a.cfg.XrayConfig() + ".new"
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(path, "keep"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := removeXrayTempConfig(path, a.cfg.CoreDir); err == nil {
-		t.Fatalf("cleanup failure was swallowed")
 	}
 }
 

@@ -126,10 +126,10 @@ jobs:
         run: python3 -B -m unittest discover -s scripts -p '*mirror*test.py' -v
       - name: Release preflight tests
         run: python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
-      - name: Hermes installation permission tests
-        run: sudo -- "$(command -v go)" test ./internal/manager -run '^TestHermes(System|Project|UserProject)' -count=1
+      - name: Telegram listener and ownership tests
+        run: sudo -- "$(command -v go)" test ./internal/manager -run '^Test(Hermes|LegacyTelegram|TelegramListener)' -count=1
       - name: Privileged transaction safety tests
-        run: sudo -- "$(command -v go)" test -race ./internal/manager -run '^Test(Core|Runtime|TelegramListener|TelegramPlan|TelegramApply|TelegramCompensation|LegacyTelegramRelease|ModernTelegramExplicitRelease|HermesApplyCannotResumePendingRelease|OpenClawApplyCannotResumePendingRelease|ExistingInstall|NodeCommitWithoutScenes|NodeRemoveAll|NodeFollow|Failover|MenuNodeConfirmation|DevConfigMetadata|Subscription)' -count=1
+        run: sudo -- "$(command -v go)" test -race ./internal/manager -run '^Test(Core|Runtime|TelegramListener|TelegramPlan|TelegramCompensation|LegacyTelegramRelease|ModernTelegramExplicitRelease|SourceMenu|DiagnosticMenu|RejectOptionLike|NodeCommandRejects|ExistingInstall|NodeCommitWithoutScenes|NodeRemoveAll|NodeFollow|Failover|MenuNodeConfirmation|DevConfigMetadata|Subscription)' -count=1
       - name: Workflow validation
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -no-color .github/workflows/*.yml
       - name: Require clean source before build
@@ -200,40 +200,28 @@ jobs:
             rm -rf -- "$canary_dir"
           }
           trap cleanup EXIT
-          versions=(v0.7.1 v0.8.0 v0.9.2 v0.11.0 v0.12.3 v0.13.0 v0.14.0 v0.15.0)
-          digests=(
-            08a12e5716166c76095c54f6ea8227db8f623a719051479ceb7d6720c5c0da38
-            6f650d09dcb67d1f745b2e381e6358b2821253edea8b365415f9922e0bbe171a
-            0464e87cb15fbcfd6f967202d805f2d699952a5c12053b9392d1025d34368cdc
-            2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab94643c0bcb4389a195
-            6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc
-            424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2
-            67f3ddcec8786ff5adea0817cf80a982b5822ce878959a1133ac1c14fb0c8007
-            5bfc3c9b5b2a8c35f2633f9f7b9da89cd213329d23d556206d1f4f1a692e2e8a
-          )
-          for i in "${!versions[@]}"; do
-            old_bundle="$canary_dir/proxyscene_bundle_linux_amd64-${versions[$i]}.tar.gz"
-            curl -q -fsSL --proto '=https' --proto-redir '=https' \
-              --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 \
-              --max-filesize 104857600 -o "$old_bundle" \
-              "https://github.com/longlannet/proxyscene/releases/download/${versions[$i]}/proxyscene_bundle_linux_amd64.tar.gz"
-            printf '%s  %s\n' "${digests[$i]}" "$old_bundle" | sha256sum -c -
-            canary_status=0
-            PROXYSCENE_CONTAINER_TEST=1 bash scripts/systemd-integration-test.sh \
-              dist/proxyscene_bundle_linux_amd64.tar.gz "$old_bundle" 2>&1 \
-              | tee "$evidence_dir/${versions[$i]}.log" || canary_status=$?
-            printf '{"exit_code":%d}\n' "$canary_status" > "$evidence_dir/${versions[$i]}.json"
-            if (( canary_status != 0 )); then exit "$canary_status"; fi
-            if [[ "${versions[$i]}" == v0.11.0 ]]; then
-              mirror_status=0
-              PROXYSCENE_MIRROR_CONTAINER_TEST=1 python3 -I -B scripts/mirror-candidate-integration-test.py \
-                --candidate-dir dist --candidate-tag "$VERSION" --candidate-commit "$COMMIT" \
-                --baseline-bundle "$old_bundle" \
-                --evidence "${RUNNER_TEMP}/proxyscene-mirror-candidate-evidence" || mirror_status=$?
-              printf '{"exit_code":%d}\n' "$mirror_status" > "$evidence_dir/mirror.json"
-              if (( mirror_status != 0 )); then exit "$mirror_status"; fi
-            fi
-          done
+          baseline="$(jq -er '.tag' scripts/upgrade-baseline.json)"
+          digest="$(jq -er '.amd64_bundle_sha256' scripts/upgrade-baseline.json)"
+          [[ "$baseline" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
+          old_bundle="$canary_dir/proxyscene_bundle_linux_amd64-$baseline.tar.gz"
+          curl -q -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 \
+            --max-filesize 104857600 -o "$old_bundle" \
+            "https://github.com/longlannet/proxyscene/releases/download/$baseline/proxyscene_bundle_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$digest" "$old_bundle" | sha256sum -c -
+          canary_status=0
+          PROXYSCENE_CONTAINER_TEST=1 bash scripts/systemd-integration-test.sh \
+            dist/proxyscene_bundle_linux_amd64.tar.gz "$old_bundle" 2>&1 \
+            | tee "$evidence_dir/$baseline.log" || canary_status=$?
+          printf '{"exit_code":%d}\n' "$canary_status" > "$evidence_dir/$baseline.json"
+          if (( canary_status != 0 )); then exit "$canary_status"; fi
+          mirror_status=0
+          PROXYSCENE_MIRROR_CONTAINER_TEST=1 python3 -I -B scripts/mirror-candidate-integration-test.py \
+            --candidate-dir dist --candidate-tag "$VERSION" --candidate-commit "$COMMIT" \
+            --baseline-bundle "$old_bundle" \
+            --evidence "${RUNNER_TEMP}/proxyscene-mirror-candidate-evidence" || mirror_status=$?
+          printf '{"exit_code":%d}\n' "$mirror_status" > "$evidence_dir/mirror.json"
+          if (( mirror_status != 0 )); then exit "$mirror_status"; fi
       - name: Prepare minimal release canary summary
         if: always()
         shell: bash
@@ -270,10 +258,12 @@ jobs:
               "candidate_commit": public_value("CANDIDATE_COMMIT", r"[0-9a-f]{40}"),
               "checks": [],
           }
-          for tag in ("v0.7.1", "v0.8.0", "v0.9.2", "v0.11.0", "v0.12.3", "v0.13.0", "v0.14.0", "v0.15.0"):
-              code = exit_code(record(systemd / (tag + ".json")).get("exit_code"))
-              summary["checks"].append({"name": "systemd-baseline-" + tag,
-                  "executed": code is not None, "passed": code == 0, "exit_code": code})
+          tag = json.loads(Path("scripts/upgrade-baseline.json").read_text())["tag"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise ValueError("invalid baseline")
+          code = exit_code(record(systemd / (tag + ".json")).get("exit_code"))
+          summary["checks"].append({"name": "systemd-baseline-" + tag,
+              "executed": code is not None, "passed": code == 0, "exit_code": code})
           result = record(mirror / "result.json")
           code = exit_code(record(systemd / "mirror.json").get("exit_code"))
           summary["checks"].append({"name": "mirror-candidate",

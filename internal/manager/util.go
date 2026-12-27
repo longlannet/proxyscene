@@ -56,10 +56,6 @@ func envBool(key string, fallback bool) bool {
 	return fallback
 }
 
-func splitFields(s string) []string {
-	return strings.Fields(strings.ReplaceAll(s, ",", " "))
-}
-
 func itoa(n int) string { return strconv.Itoa(n) }
 
 func requireRoot() error {
@@ -1678,25 +1674,6 @@ func commandUserSystemctlPersisted(ctx context.Context, userName string, identit
 	cmd.Env = append(cmd.Env, env...)
 	label := "以记录身份执行用户 " + userName + " 的 systemd 命令"
 	return cmd, label, nil
-}
-
-// userBusAvailable 报告目标用户的 systemd 用户总线（/run/user/<uid>/bus）是否在运行。
-func userBusAvailable(userName string) bool {
-	uid, _, err := lookupLocalUser(userName)
-	if err != nil {
-		return false
-	}
-	_, err = os.Stat("/run/user/" + uid + "/bus")
-	return err == nil
-}
-
-// warnIfUserBusMissing 在目标用户没有可用 systemd 用户总线时打印明确指引：用户级注入此时
-// 不会生效、开机也不会自动恢复，需 loginctl enable-linger。把"静默跳过"升级为可见前置提示。
-func warnIfUserBusMissing(userName string) {
-	if userBusAvailable(userName) {
-		return
-	}
-	fmt.Printf("提示：用户 %s 的 systemd 用户总线未运行——其用户级 Telegram 代理注入暂不会生效，开机也不会自动恢复；请先执行：loginctl enable-linger %s\n", userName, userName)
 }
 
 func validPort(port int, field string) error {

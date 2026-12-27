@@ -112,21 +112,16 @@ func TestRuntimeResourceHermesRecoveryRetainsPendingAcrossServiceFailure(t *test
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
 	st := newStore()
-	if _, err := h.app.applyTelegram(st, []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
-	cfg := h.app.cfg
-	cfg.TGHTTPPort += 1000
-	candidate := NewApp(cfg)
-	plan, err := candidate.planTelegramSelection(st, []systemdTargetName{target}, true, nil)
+	h.seedLegacyHermes(t, h.app, target)
+	plan, err := h.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := captureRuntimeTelegram(h.app, candidate, st, st, plan)
+	snapshot, err := captureRuntimeTelegram(h.app, st, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := candidate.applyTelegramPlan(st, plan); err != nil {
+	if err := h.app.restoreTelegramPlan(st, plan); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -169,14 +164,12 @@ func TestRuntimeResourceHermesReleasedOwnershipReconstructedWithNewGeneration(t 
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
 	st := newStore()
-	if _, err := h.app.applyTelegram(st, []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
-	plan, err := h.app.planTelegram(st, false)
+	h.seedLegacyHermes(t, h.app, target)
+	plan, err := h.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := captureRuntimeTelegram(h.app, h.app, st, st, plan)
+	snapshot, err := captureRuntimeTelegram(h.app, st, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,26 +193,23 @@ func TestRuntimeResourceOpenClawPreservesOtherFieldsAndRetriesFixedTargets(t *te
 	h.app.cfg.ManageOpenClawConfig = true
 	first := h.target("openclaw-first.service")
 	second := h.target("openclaw-second.service")
-	h.applyAndCommit(t, first, h.app.cfg.HTTPAddr(SceneTelegram))
-	h.applyAndCommit(t, second, h.app.cfg.HTTPAddr(SceneTelegram))
+	h.seedOwned(t, first, h.app.cfg.HTTPAddr(SceneTelegram))
+	h.seedOwned(t, second, h.app.cfg.HTTPAddr(SceneTelegram))
 	oldExists := telegramUserUnitExists
 	oldCtl := userSystemctlRun
 	t.Cleanup(func() { telegramUserUnitExists = oldExists; userSystemctlRun = oldCtl })
 	telegramUserUnitExists = func(string, string) bool { return true }
 	userSystemctlRun = func(string, *persistedUserIdentity, string, ...string) error { return nil }
-	cfg := h.app.cfg
-	cfg.TGHTTPPort += 1000
-	candidate := NewApp(cfg)
 	st := newStore()
-	plan, err := candidate.planTelegramSelection(st, []systemdTargetName{first, second}, true, nil)
+	plan, err := h.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := captureRuntimeTelegram(h.app, candidate, st, st, plan)
+	snapshot, err := captureRuntimeTelegram(h.app, st, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := candidate.applyOpenClawTelegramProxy(first, cfg.HTTPAddr(SceneTelegram)); err != nil {
+	if err := h.app.restoreTelegramPlan(st, plan); err != nil {
 		t.Fatal(err)
 	}
 	raw := bytes.Replace(h.config(t), []byte(`"other":1`), []byte(`"other":2`), 1)
@@ -561,20 +551,18 @@ func TestRuntimeResourceHermesQuarantinedCASCrashRestoresBeforeFile(t *testing.T
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
 	st := newStore()
-	if _, err := h.app.applyTelegram(st, []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
-	cfg := h.app.cfg
-	cfg.TGHTTPPort += 1000
-	candidate := NewApp(cfg)
-	plan, err := candidate.planTelegramSelection(st, []systemdTargetName{target}, true, nil)
+	h.seedLegacyHermes(t, h.app, target)
+	plan, err := h.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := captureRuntimeTelegram(h.app, candidate, st, st, plan)
+	snapshot, err := captureRuntimeTelegram(h.app, st, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Older transactions replaced a managed file rather than releasing it.
+	// Their receipts required a present file even after a crash during CAS.
+	snapshot.Hermes[0].AllowAbsent = false
 	retained := filepath.Join(filepath.Dir(h.systemPath), telegramSystemQuarantineName(filepath.Base(h.systemPath)))
 	if err := os.Rename(h.systemPath, retained); err != nil {
 		t.Fatal(err)
@@ -608,19 +596,17 @@ func TestRuntimeResourceHermesAbsentReleaseDoesNotRestartReplacement(t *testing.
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
 	st := newStore()
-	if _, err := h.app.applyTelegram(st, []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	telegramInspectPlanUnit = func(systemdTargetName, *persistedUserIdentity) (telegramPlanUnit, error) {
 		return telegramPlanUnit{resolution: telegramUnitResolution{State: telegramUnitAbsent}}, nil
 	}
 	telegramSystemUnitExists = func(string) bool { return false }
 	stubTelegramServiceState(t, telegramServiceState{LoadState: "not-found", ActiveState: "inactive"})
-	plan, err := h.app.planTelegram(st, false)
+	plan, err := h.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := captureRuntimeTelegram(h.app, h.app, st, st, plan)
+	snapshot, err := captureRuntimeTelegram(h.app, st, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +638,7 @@ func TestRuntimeResourceOpenClawAbsentReleaseRestoresWithoutReplacementRestart(t
 	h := newOpenClawTestHarness(t, `{"channels":{"telegram":{"proxy":null}},"keep":true}`)
 	h.app.cfg.ManageOpenClawConfig = true
 	target := h.target("openclaw-absent.service")
-	h.applyAndCommit(t, target, h.app.cfg.HTTPAddr(SceneTelegram))
+	h.seedOwned(t, target, h.app.cfg.HTTPAddr(SceneTelegram))
 	oldExists := telegramUserUnitExists
 	oldCtl := userSystemctlRun
 	t.Cleanup(func() { telegramUserUnitExists = oldExists; userSystemctlRun = oldCtl })
@@ -663,11 +649,11 @@ func TestRuntimeResourceOpenClawAbsentReleaseRestoresWithoutReplacementRestart(t
 	}
 	st := newStore()
 	stubTelegramServiceState(t, telegramServiceState{LoadState: "not-found", ActiveState: "inactive"})
-	plan, err := h.app.planTelegram(st, false)
+	plan, err := h.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := captureRuntimeTelegram(h.app, h.app, st, st, plan)
+	snapshot, err := captureRuntimeTelegram(h.app, st, plan)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,74 +16,13 @@ import (
 const maxTelegramUnitReadBytes int64 = 64 << 10
 const maxEffectiveTelegramUnitBytes = 1 << 20
 
-type localUserAccount struct {
-	Name string
-	Home string
-	UID  string
-}
-
-// Tests inject a scan over private fixture roots; production uses systemd discovery.
-var telegramDiscoverTargetNames = discoverTelegramTargetNames
-
-func (a *App) telegramTargets(st *Store, includeStored bool) ([]systemdTargetName, error) {
-	names, err := a.telegramTargetNames(st, includeStored)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	targets := make([]systemdTargetName, 0, len(names))
-	for _, name := range names {
-		var err error
-		targets, err = appendTelegramTargetName(targets, seen, name)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return targets, nil
-}
-
-func (a *App) telegramTargetNames(st *Store, includeStored bool) ([]string, error) {
-	names := []string{}
-	names = append(names, a.cfg.TGTargetServices...)
-	discovered, err := telegramDiscoverTargetNames()
-	names = append(names, discovered...)
-	if includeStored && st != nil {
-		names = append(names, st.TelegramTargets...)
-	}
-	return names, err
-}
-
-func appendTelegramTargetName(targets []systemdTargetName, seen map[string]bool, name string) ([]systemdTargetName, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return targets, nil
-	}
-	target, err := parseSystemdTargetName(name)
-	if err != nil {
-		return targets, err
-	}
-	key := canonicalTelegramTargetName(target)
-	if seen[key] {
-		return targets, nil
-	}
-	seen[key] = true
-	return append(targets, target), nil
-}
-
+// Resolve only previously recorded units during legacy release or recovery.
+// New fixed Telegram listeners never enumerate accounts or discover gateways.
 func canonicalTelegramTargetName(target systemdTargetName) string {
 	if target.UserMode {
 		return "user:" + target.User + ":" + target.Service
 	}
 	return target.Service
-}
-
-func discoverTelegramTargetNames() ([]string, error) {
-	values := []string{}
-	systemValues, systemErr := discoverSystemTelegramTargetNames()
-	userValues, userErr := discoverUserTelegramTargetNames()
-	values = append(values, systemValues...)
-	values = append(values, userValues...)
-	return values, errors.Join(systemErr, userErr)
 }
 
 func systemUnitSearchRoots() []string {
@@ -107,54 +46,7 @@ func systemUnitSearchRoots() []string {
 }
 
 type unitSearchRoot struct {
-	Path   string
-	Manage bool
-}
-
-func discoverSystemTelegramTargetNames() ([]string, error) {
-	roots := make([]unitSearchRoot, 0, len(systemUnitSearchRoots()))
-	for _, root := range systemUnitSearchRoots() {
-		roots = append(roots, unitSearchRoot{Path: root, Manage: true})
-	}
-	return discoverEffectiveTelegramUnits(roots, "")
-}
-
-func discoverUserTelegramTargetNames() ([]string, error) {
-	accounts, accountErr := listLocalUserAccounts()
-	if accountErr != nil {
-		return nil, accountErr
-	}
-	return discoverUserTelegramTargetNamesFor(accounts)
-}
-
-func discoverUserTelegramTargetNamesFor(accounts []localUserAccount) ([]string, error) {
-	values := []string{}
-	seen := map[string]bool{}
-	var errs []error
-	for _, account := range accounts {
-		if err := ensureUserHomeUsable(account.Home, account.Name); err != nil {
-			// /etc/passwd normally contains system accounts whose home is /,
-			// /nonexistent, or a symlink such as /bin. They are not candidates
-			// for private user units and must not make unrelated scene cleanup
-			// or uninstall fail. Explicit and stored user targets still go
-			// through the strict home validation in their management paths.
-			continue
-		}
-		services, err := discoverEffectiveTelegramUnits(userUnitSearchRootSpecsFor(account.Home, account.UID), "")
-		if err != nil {
-			errs = append(errs, fmt.Errorf("扫描用户 %s 的 systemd 单元失败：%w", account.Name, err))
-			continue
-		}
-		for _, service := range services {
-			name := "user:" + account.Name + ":" + service
-			if !seen[name] {
-				seen[name] = true
-				values = append(values, name)
-			}
-		}
-	}
-	sort.Strings(values)
-	return values, errors.Join(errs...)
+	Path string
 }
 
 func privateUserUnitRoots(home string) []string {
@@ -164,35 +56,31 @@ func privateUserUnitRoots(home string) []string {
 	}
 }
 
-func globalUserUnitRoots() []string {
-	return []string{"/etc/xdg/systemd/user", "/etc/systemd/user", "/run/systemd/user", "/usr/local/lib/systemd/user", "/usr/local/share/systemd/user", "/lib/systemd/user", "/usr/lib/systemd/user", "/usr/share/systemd/user"}
-}
-
 func userUnitSearchRootSpecsFor(home, uid string) []unitSearchRoot {
 	private := privateUserUnitRoots(home)
 	roots := []unitSearchRoot{
-		{Path: filepath.Join(home, ".config/systemd/user.control"), Manage: true},
+		{Path: filepath.Join(home, ".config/systemd/user.control")},
 	}
 	if uid != "" {
 		runtime := filepath.Join("/run/user", uid, "systemd")
 		roots = append(roots,
-			unitSearchRoot{Path: filepath.Join(runtime, "user.control"), Manage: true},
-			unitSearchRoot{Path: filepath.Join(runtime, "transient"), Manage: true},
-			unitSearchRoot{Path: filepath.Join(runtime, "generator.early"), Manage: true},
+			unitSearchRoot{Path: filepath.Join(runtime, "user.control")},
+			unitSearchRoot{Path: filepath.Join(runtime, "transient")},
+			unitSearchRoot{Path: filepath.Join(runtime, "generator.early")},
 		)
 	}
 	roots = append(roots,
-		unitSearchRoot{Path: private[0], Manage: true},
+		unitSearchRoot{Path: private[0]},
 		unitSearchRoot{Path: "/etc/xdg/systemd/user"},
 		unitSearchRoot{Path: "/etc/systemd/user"},
 	)
 	if uid != "" {
 		runtime := filepath.Join("/run/user", uid, "systemd")
-		roots = append(roots, unitSearchRoot{Path: filepath.Join(runtime, "user"), Manage: true})
+		roots = append(roots, unitSearchRoot{Path: filepath.Join(runtime, "user")})
 	}
 	roots = append(roots,
 		unitSearchRoot{Path: "/run/systemd/user"},
-		unitSearchRoot{Path: private[1], Manage: true},
+		unitSearchRoot{Path: private[1]},
 		unitSearchRoot{Path: "/usr/local/lib/systemd/user"},
 		unitSearchRoot{Path: "/usr/local/share/systemd/user"},
 		unitSearchRoot{Path: "/lib/systemd/user"},
@@ -202,8 +90,8 @@ func userUnitSearchRootSpecsFor(home, uid string) []unitSearchRoot {
 	if uid != "" {
 		runtime := filepath.Join("/run/user", uid, "systemd")
 		roots = append(roots,
-			unitSearchRoot{Path: filepath.Join(runtime, "generator"), Manage: true},
-			unitSearchRoot{Path: filepath.Join(runtime, "generator.late"), Manage: true},
+			unitSearchRoot{Path: filepath.Join(runtime, "generator")},
+			unitSearchRoot{Path: filepath.Join(runtime, "generator.late")},
 		)
 	}
 	return roots
@@ -225,99 +113,6 @@ func userUnitExists(userName, service string) bool {
 		roots = append(roots, root.Path)
 	}
 	return unitFileExistsInRoots(service, roots)
-}
-
-func discoverEffectiveTelegramUnits(roots []unitSearchRoot, prefix string) ([]string, error) {
-	values := []string{}
-	seen := map[string]bool{}
-	seenFragments := map[string]bool{}
-	var errs []error
-	rootPaths := make([]string, 0, len(roots))
-	for _, root := range roots {
-		rootPaths = append(rootPaths, root.Path)
-	}
-	for _, root := range roots {
-		entries, err := os.ReadDir(root.Path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("读取 systemd 单元目录 %s 失败：%w", root.Path, err))
-			continue
-		}
-		for _, entry := range entries {
-			service := entry.Name()
-			if !strings.HasSuffix(service, ".service") || safeSystemdServiceName(service) != nil || seen[service] {
-				continue
-			}
-			// The first occurrence wins even when it is a mask, alias, malformed file,
-			// or unrelated service. Lower-priority vendor files must never punch through
-			// an administrator/runtime override.
-			seen[service] = true
-			entryPath := filepath.Join(root.Path, service)
-			info, err := os.Lstat(entryPath)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("读取 systemd 单元信息 %s 失败：%w", entryPath, err))
-				continue
-			}
-			if !root.Manage {
-				continue
-			}
-			resolution := resolveTelegramUnitInRoots(service, rootPaths)
-			if current, statErr := os.Lstat(entryPath); statErr != nil || !sameTelegramUnitFileEvidence(info, current) {
-				errs = append(errs, fmt.Errorf("%w：%s", errTelegramUnitChanged, entryPath))
-				continue
-			}
-			if resolution.State == telegramUnitMasked {
-				continue
-			}
-			if resolution.State != telegramUnitResolved {
-				if resolution.Err == nil {
-					resolution.Err = fmt.Errorf("%w：扫描到的单元已消失：%s", errTelegramUnitChanged, entryPath)
-				}
-				errs = append(errs, resolution.Err)
-				continue
-			}
-			path := resolution.Path
-			fragmentIdentity := effectiveUnitFragmentIdentity(path, service)
-			if seenFragments[fragmentIdentity] {
-				continue
-			}
-			seenFragments[fragmentIdentity] = true
-			content, err := readResolvedTelegramUnitContent(resolution, roots)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("读取 systemd 单元 %s 失败：%w", path, err))
-				continue
-			}
-			kind, err := classifyTelegramUnitContent(content)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("识别 systemd 单元 %s 失败：%w", path, err))
-				continue
-			}
-			if kind != telegramUnitOther {
-				discoveredService := canonicalUnitNameForFragment(path, service)
-				canonical := resolveTelegramUnitInRoots(discoveredService, rootPaths)
-				if canonical.Err != nil {
-					errs = append(errs, canonical.Err)
-					continue
-				}
-				if canonical.State != telegramUnitResolved || !sameUnitFragment(canonical.Path, path) {
-					discoveredService = service
-				}
-				values = append(values, prefix+discoveredService)
-			}
-		}
-	}
-	sort.Strings(values)
-	return values, errors.Join(errs...)
-}
-
-func effectiveUnitFragmentIdentity(path, requested string) string {
-	_, instance, kind := splitServiceUnitName(normalizeSystemdServiceName(requested))
-	if kind == serviceUnitInstance {
-		return filepath.Clean(path) + "\x00" + instance
-	}
-	return filepath.Clean(path) + "\x00"
 }
 
 type telegramUnitResolutionState uint8
@@ -576,54 +371,6 @@ func unitNameInSearchRoots(path string, roots []string) (string, bool) {
 	return "", false
 }
 
-func walkTelegramUnitFiles(root string, visit func(path, service string) error) error {
-	if root == "" {
-		return nil
-	}
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".service") {
-			continue
-		}
-		if err := safeSystemdServiceName(name); err != nil {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		if err := visit(filepath.Join(root, name), name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// 采用精确识别而非泛关键字子串，避免把名字里碰巧含 openclaw/hermes 的无关单元误判进来
-// （例如 openclaw-xhigh-guard.service 这种仅文件名带 openclaw 的守护单元）：
-//   - OpenClaw：要求带厂商标记 Environment=OPENCLAW_SERVICE_MARKER=openclaw 且
-//     OPENCLAW_SERVICE_KIND=gateway——只命中网关，排除 guard 与 node 等非 Telegram 角色。
-//   - Hermes：无专用 env 标记，按单元名 hermes-gateway[-<profile>] 或 ExecStart 调用
-//     hermes_cli / hermes-agent 的 gateway 子命令来识别（涵盖 profile 实例单元）。
-func telegramRelatedUnit(path, service string) (bool, error) {
-	content, err := readTelegramUnitContent(path)
-	if err != nil {
-		return false, err
-	}
-	kind, err := classifyTelegramUnitContent(content)
-	return kind != telegramUnitOther && err == nil, err
-}
-
 type telegramUnitKind uint8
 
 const (
@@ -652,23 +399,6 @@ func classifyTelegramUnitContent(content string) (telegramUnitKind, error) {
 		}
 	}
 	return telegramUnitOther, nil
-}
-
-// unitLooksLikeTelegramClient 解析单元内容，按 OpenClaw 厂商标记或 Hermes 程序身份判定。
-func unitLooksLikeTelegramClient(content string) bool {
-	kind, err := classifyTelegramUnitContent(content)
-	return err == nil && kind != telegramUnitOther
-}
-
-// unitHasOpenClawGatewayMarker 报告单元是否带 OpenClaw 网关的厂商标记
-// （Environment=OPENCLAW_SERVICE_MARKER=openclaw 且 OPENCLAW_SERVICE_KIND=gateway）。
-// 该标记是 OpenClaw 网关稳定、机器可读的身份信号，检测与 openclaw 路由都据此判定。
-func unitHasOpenClawGatewayMarker(content string) bool {
-	environment, err := effectiveServiceEnvironment(content)
-	if err != nil {
-		return false
-	}
-	return environment["OPENCLAW_SERVICE_MARKER"] == "openclaw" && environment["OPENCLAW_SERVICE_KIND"] == "gateway"
 }
 
 func effectiveServiceEnvironment(content string) (map[string]string, error) {
@@ -1284,30 +1014,4 @@ func serviceDashPrefixNames(name string) []string {
 		search = strings.TrimSuffix(truncated, "-")
 	}
 	return names
-}
-
-func listLocalUserAccounts() ([]localUserAccount, error) {
-	b, err := os.ReadFile("/etc/passwd")
-	if err != nil {
-		return nil, err
-	}
-	accounts := []localUserAccount{}
-	for _, line := range strings.Split(string(b), "\n") {
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Split(line, ":")
-		// 与 parsePasswdLine 一致要求完整的 7 字段记录。
-		if len(fields) < 7 {
-			continue
-		}
-		name := fields[0]
-		uid := fields[2]
-		home := fields[5]
-		if _, err := strconv.ParseUint(uid, 10, 32); err != nil || validateUserName(name) != nil || home == "" || !filepath.IsAbs(home) {
-			continue
-		}
-		accounts = append(accounts, localUserAccount{Name: name, Home: home, UID: uid})
-	}
-	return accounts, nil
 }

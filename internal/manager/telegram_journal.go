@@ -87,11 +87,6 @@ type telegramProxyJournalEntry struct {
 	PendingManagedContent string                 `json:"pending_managed_content,omitempty"`
 }
 
-type telegramHermesApplyPreparation struct {
-	managed   bool
-	reconcile bool
-}
-
 type telegramHermesRestorePreparation struct {
 	owned          bool
 	removedContent []byte
@@ -789,101 +784,7 @@ func telegramOwnedContentCandidates(entry *telegramProxyJournalEntry) [][]byte {
 	return candidates
 }
 
-func (a *App) prepareHermesTelegramApply(target systemdTargetName, desired []byte) (telegramHermesApplyPreparation, error) {
-	result := telegramHermesApplyPreparation{}
-	key := canonicalTelegramTargetName(target)
-	err := withFileLock(a.telegramProxyJournalLockPath(), func() error {
-		journal, err := a.loadTelegramProxyJournal()
-		if err != nil {
-			return err
-		}
-		entry := journal.Targets[key]
-		var identity *persistedUserIdentity
-		if target.UserMode {
-			if entry == nil {
-				identity, err = capturePersistedUserIdentity(target.User, telegramLookupUserIdentity)
-			} else {
-				identity = entry.Identity
-				err = verifyTelegramUserIdentity(target, identity)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if err := telegramValidateHermesTarget(target, identity, ""); err != nil {
-			return err
-		}
-		path, err := a.telegramManagedArtifactPath(target, identity)
-		if err != nil {
-			return err
-		}
-		current, readErr := readTelegramManagedArtifact(target, identity, path, maxTelegramManagedContentBytes)
-		missing := errors.Is(readErr, os.ErrNotExist)
-		if entry == nil {
-			if readErr == nil {
-				return fmt.Errorf("目标 %s 的 proxyscene drop-in 已存在但没有 ownership journal，拒绝覆盖：%s", key, path)
-			}
-			if !missing {
-				return fmt.Errorf("检查目标 %s 的未托管 drop-in 失败，拒绝覆盖：%w", key, readErr)
-			}
-			if err := validateHermesTelegramRestartSafety(target, identity); err != nil {
-				return err
-			}
-			entry = &telegramProxyJournalEntry{
-				Target:                key,
-				Artifact:              telegramArtifactForTarget(target),
-				Identity:              identity,
-				Phase:                 telegramPhasePrepared,
-				ManagedContent:        string(desired),
-				PendingManagedContent: string(desired),
-			}
-			journal.Targets[key] = entry
-			if err := a.saveTelegramProxyJournal(journal); err != nil {
-				return err
-			}
-			result.managed = true
-			if err := writeTelegramManagedArtifact(target, identity, path, nil, true, desired); err != nil {
-				return fmt.Errorf("写入目标 %s 的 Telegram drop-in 失败：%w", key, err)
-			}
-			result.reconcile = true
-			return nil
-		}
-
-		result.managed = true
-		if entry.Phase == telegramPhaseRestoring {
-			return fmt.Errorf("目标 %s 的 Telegram ownership 正在退管，拒绝在应用过程中隐式释放；请先完成恢复", key)
-		}
-		if readErr != nil && !missing {
-			return fmt.Errorf("目标 %s 的受管 drop-in 无法安全读取，保留文件和 ownership：%w", key, readErr)
-		}
-		if readErr == nil && !telegramContentOwnedByEntry(current, entry) {
-			return fmt.Errorf("目标 %s 的受管 drop-in 已被操作员修改，保留文件和 ownership", key)
-		}
-		if entry.Phase == telegramPhaseActive && readErr == nil &&
-			bytes.Equal(current, []byte(entry.ManagedContent)) && entry.ManagedContent == string(desired) {
-			return nil
-		}
-
-		if err := validateHermesTelegramRestartSafety(target, identity); err != nil {
-			return err
-		}
-		entry.Phase = telegramPhasePrepared
-		entry.PendingManagedContent = string(desired)
-		if err := a.saveTelegramProxyJournal(journal); err != nil {
-			return err
-		}
-		if readErr != nil || !bytes.Equal(current, desired) {
-			if err := writeTelegramManagedArtifact(target, identity, path, current, missing, desired); err != nil {
-				return fmt.Errorf("写入目标 %s 的 Telegram drop-in 失败：%w", key, err)
-			}
-		}
-		result.reconcile = true
-		return nil
-	})
-	return result, err
-}
-
-func (a *App) commitHermesTelegramApply(target systemdTargetName) error {
+func (a *App) commitRecoveredHermesTelegramProxy(target systemdTargetName) error {
 	key := canonicalTelegramTargetName(target)
 	return withFileLock(a.telegramProxyJournalLockPath(), func() error {
 		journal, err := a.loadTelegramProxyJournal()
@@ -1055,25 +956,6 @@ func (a *App) verifyHermesTelegramTargetIdentity(target systemdTargetName) error
 	return nil
 }
 
-func (a *App) allManagedHermesTelegramTargets() ([]systemdTargetName, error) {
-	var targets []systemdTargetName
-	err := withFileLock(a.telegramProxyJournalLockPath(), func() error {
-		journal, err := a.loadTelegramProxyJournal()
-		if err != nil {
-			return err
-		}
-		for key := range journal.Targets {
-			target, err := parseSystemdTargetName(key)
-			if err != nil {
-				return err
-			}
-			targets = appendUniqueTelegramTarget(targets, target)
-		}
-		return nil
-	})
-	return targets, err
-}
-
 func (a *App) reloadAndRestartTelegramArtifactTarget(target systemdTargetName) error {
 	identity, _, err := a.knownTelegramTargetIdentity(target)
 	if err != nil {
@@ -1236,7 +1118,7 @@ func (a *App) cleanupHermesTelegramTarget(target systemdTargetName) error {
 	return a.commitHermesTelegramRestore(target)
 }
 
-func (a *App) cleanupLegacyTelegramTargets(st *Store, desired, ready map[string]bool) error {
+func (a *App) cleanupLegacyTelegramTargets(st *Store) error {
 	if st == nil || len(st.TelegramTargets) == 0 {
 		return nil
 	}
@@ -1250,10 +1132,6 @@ func (a *App) cleanupLegacyTelegramTargets(st *Store, desired, ready map[string]
 			continue
 		}
 		key := canonicalTelegramTargetName(target)
-		if desired[key] && !ready[key] {
-			next = appendUniqueString(next, key)
-			continue
-		}
 		if err := a.cleanupLegacyTelegramTarget(st, target); err != nil {
 			next = appendUniqueString(next, key)
 			errs = append(errs, fmt.Errorf("协调旧 Telegram migration 目标 %s 失败：%w", key, err))

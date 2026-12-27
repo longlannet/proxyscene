@@ -67,9 +67,7 @@ func newRemoveAllNodesRuntimeFixture(t *testing.T) *removeAllNodesRuntimeFixture
 	if err := core.app.applyDev(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := core.app.applyTelegram(core.store, []systemdTargetName{telegram.target()}); err != nil {
-		t.Fatal(err)
-	}
+	telegram.seedLegacyHermes(t, core.app, telegram.target())
 	f.devOwned, err = core.app.loadDevBackup()
 	if err != nil {
 		t.Fatal(err)

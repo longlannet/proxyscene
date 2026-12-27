@@ -29,7 +29,7 @@ func TestNodeProbeTargetsFollowScope(t *testing.T) {
 		{"全部", []string{defaultTestURL, githubProbeURL, npmProbeURL, telegramProbeURL}},
 	} {
 		t.Run(tc.scope, func(t *testing.T) {
-			scenes, err := nodeProbeScenes(tc.scope)
+			scenes, err := nodeProbeScenes(newStore(), tc.scope)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -49,7 +49,7 @@ func TestNodeProbeTargetsFollowScope(t *testing.T) {
 			}
 		})
 	}
-	if _, err := nodeProbeScenes("unknown"); err == nil {
+	if _, err := nodeProbeScenes(newStore(), "unknown"); err == nil {
 		t.Fatal("unknown scope silently selected a default probe")
 	}
 	for _, scenes := range [][]Scene{nil, {SceneTelegram, "unknown"}} {

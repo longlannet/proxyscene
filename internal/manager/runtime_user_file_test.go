@@ -271,7 +271,7 @@ func testRuntimeClawQuarantine(t *testing.T, published bool) {
 		return unit, nil
 	}
 	openClawWriteUserConfigCAS = realCAS
-	h.applyAndCommit(t, target, h.app.cfg.HTTPAddr(SceneTelegram))
+	h.seedOwned(t, target, h.app.cfg.HTTPAddr(SceneTelegram))
 	f.store.SceneEnabled[SceneTelegram] = true
 	f.store.RuntimeConfig = f.app.cfg.runtimeConfig()
 	if err := f.app.saveStore(f.store); err != nil {
@@ -388,69 +388,27 @@ func TestRuntimeUserFileNpmExplicitValues(t *testing.T) {
 	}
 }
 
-func TestRuntimeResourceOpenClawLateAcquisition(t *testing.T) {
-	const original = `{"channels":{"telegram":{"proxy":"http://original.invalid"}}}`
-	for _, tc := range []struct{ name, before, edited string }{
-		{"proxy", original, `{"channels":{"telegram":{"proxy":"http://operator.invalid"}}}`},
-		{"lexeme", original, `{"channels":{"telegram":{"proxy":'http://original.invalid'}}}`},
-		{"parent", `{}`, `{"channels":{"telegram":{}}}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testOpenClawLateAcquisition(t, tc.before, tc.edited)
-		})
-	}
-}
-
-func testOpenClawLateAcquisition(t *testing.T, before, edited string) {
-	realCAS := openClawWriteUserConfigCAS
-	h := newOpenClawTestHarness(t, before)
-	openClawWriteUserConfigCAS = realCAS
-	h.app.cfg.ManageOpenClawConfig = true
-	target := h.target("openclaw-first.service")
-	oldExists, oldCtl := telegramUserUnitExists, userSystemctlRun
-	t.Cleanup(func() { telegramUserUnitExists = oldExists; userSystemctlRun = oldCtl })
+func TestRuntimeResourceOpenClawRejectsLateEditOnRelease(t *testing.T) {
+	oldExists := telegramUserUnitExists
+	t.Cleanup(func() { telegramUserUnitExists = oldExists })
 	telegramUserUnitExists = func(string, string) bool { return true }
-	userSystemctlRun = func(string, *persistedUserIdentity, string, ...string) error { return nil }
+	h := newOpenClawTestHarness(t, "{}")
+	h.seedOwned(t, h.target("openclaw-first.service"), h.app.cfg.HTTPAddr(SceneTelegram))
 	st := newStore()
-	candidate := NewApp(h.app.cfg)
-	plan, err := candidate.planTelegramSelection(st, []systemdTargetName{target}, true, nil)
+	plan, err := h.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := captureRuntimeTelegram(h.app, candidate, st, st, plan)
-	if err != nil {
-		t.Fatal(err)
+	const edited = `{"channels":{"telegram":{"proxy":"http://operator.invalid"}}}`
+	devIOWrite(t, h.configPath, edited)
+	if _, err := captureRuntimeTelegram(h.app, st, plan); err == nil {
+		t.Fatal("accepted an edit between plan and capture")
 	}
-	candidate.userFiles = &runtimeUserFiles{resources: &runtimeResourceSnapshot{Telegram: snapshot}, checkpoint: func() error { return nil }}
-	originalRead := openClawReadUserConfig
-	changed := false
-	openClawReadUserConfig = func(user, path string, max int64) ([]byte, error) {
-		b, err := originalRead(user, path, max)
-		if err == nil && !changed {
-			changed = true
-			devIOWrite(t, path, edited)
-		}
-		return b, err
+	if err := h.app.restoreTelegramPlan(st, plan); err == nil {
+		t.Fatal("release proceeded after operator edit")
 	}
-	_, err = candidate.applyTelegramPlan(st, plan)
-	if !changed {
-		t.Fatal("did not inject edit")
-	}
-	if err == nil {
-		t.Error("unexpectedly accepted edit after validation")
-	}
-	if !bytes.Equal(h.config(t), []byte(edited)) {
-		t.Error("operator's proxy was overwritten")
-	}
-	if h.journal(t).Users[h.user] != nil {
-		t.Error("new ownership taken for concurrent operator edit")
-	}
-	if err := compensateRuntimeTelegram(h.app, snapshot); err != nil {
-		t.Fatalf("recovery after outer failure: %v", err)
-	}
-
-	if !bytes.Equal(h.config(t), []byte(edited)) {
-		t.Error("recovery changed the unowned file")
+	if string(h.config(t)) != edited || h.journal(t).Users[h.user].Phase != openClawPhaseActive {
+		t.Fatal("operator edit or original ownership lost")
 	}
 }
 

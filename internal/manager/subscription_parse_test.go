@@ -137,8 +137,8 @@ func TestSubscriptionDiagnosticsCountUnknownAgainstLimits(t *testing.T) {
 
 func TestSubscriptionDiagnosticsHysteriaAliasesRecognized(t *testing.T) {
 	body := "hy2://PUBLIC-TEST-PASSWORD@one.example:443\nhysteria2://PUBLIC-TEST-PASSWORD@two.example:443"
-	urls, tooMany := extractNodeURLsLimited(body, maxSubscriptionNodes)
-	if tooMany || len(urls) != 2 {
+	urls, incomplete, tooMany := extractSubscriptionURLsLimited(body, maxSubscriptionNodes)
+	if incomplete || tooMany || len(urls) != 2 {
 		t.Fatalf("Hysteria2 aliases were not extracted: count=%d tooMany=%v", len(urls), tooMany)
 	}
 	for _, raw := range urls {

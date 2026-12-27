@@ -15,6 +15,12 @@ func subscriptionNodeIdentity(raw string) string {
 	if err != nil {
 		return "raw:" + raw
 	}
+	return preparedConnectionIdentity(prepared)
+}
+
+// Only use freshly parsed outbound settings here, before runtime tags are set.
+func preparedConnectionIdentity(prepared preparedNode) string {
+	raw := prepared.RawURL
 	encoded, err := json.Marshal(prepared.Parsed.Outbound)
 	if err != nil {
 		return "raw:" + raw
@@ -32,17 +38,4 @@ func subscriptionNodeIdentity(raw string) string {
 		return "raw:" + raw
 	}
 	return fmt.Sprintf("config:%s:%x", prepared.Parsed.Protocol, sha256.Sum256(canonical))
-}
-
-// Keep selections stable, then prefer manually retained nodes. Ties keep the
-// first stored node. Other copies keep ownership from unrefreshed sources and
-// are removed when no remaining source provides them, even if selected.
-func subscriptionNodePriority(node Node, protected map[string]bool) int {
-	if protected[node.ID] {
-		return 2
-	}
-	if !node.SubscriptionManaged {
-		return 1
-	}
-	return 0
 }

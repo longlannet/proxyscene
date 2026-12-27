@@ -164,22 +164,72 @@ func writeOpenClawJournalCopy(t *testing.T, path string, journal *openClawProxyJ
 	}
 }
 
-func (h *openClawTestHarness) applyAndCommit(t *testing.T, target systemdTargetName, proxy string) {
+// Construct only the file and journal states needed to test release and
+// recovery. No discovery, apply transaction, reload or systemctl is involved.
+func (h *openClawTestHarness) seedOwned(t *testing.T, target systemdTargetName, proxy string) {
 	t.Helper()
-	managed, changed, err := h.app.applyOpenClawTelegramProxy(target, proxy)
-	if err != nil || !managed || !changed {
-		t.Fatalf("apply: managed=%v changed=%v err=%v", managed, changed, err)
+	journal := h.journal(t)
+	if entry := journal.Users[h.user]; entry != nil {
+		if entry.ManagedValue != proxy {
+			t.Fatal("inconsistent shared fixture")
+		}
+		entry.Targets = appendUniqueString(entry.Targets, canonicalTelegramTargetName(target))
+	} else {
+		raw := h.config(t)
+		current, present, channels, telegram, err := openClawTelegramProxyState(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lexeme, _, err := openClawTelegramProxyLexeme(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity, err := capturePersistedUserIdentity(h.user, openClawLookupUserIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal.Users[h.user] = &openClawProxyJournalEntry{
+			User: h.user, Identity: identity, OriginalValue: current, OriginalLexeme: lexeme, OriginalPresent: present,
+			OriginalStructureRecorded: true, OriginalChannelsPresent: channels, OriginalTelegramPresent: telegram,
+			ManagedValue: proxy, Targets: []string{canonicalTelegramTargetName(target)}, Phase: openClawPhaseActive,
+		}
+		out, _, err := restoreOpenClawProxyValue(raw, proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(h.configPath, out, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := h.app.commitOpenClawTelegramProxyApply(target); err != nil {
-		t.Fatalf("commit apply: %v", err)
+	if err := h.app.saveOpenClawProxyJournal(journal); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestSetOpenClawTelegramProxyPreservesOtherKeys(t *testing.T) {
+func (h *openClawTestHarness) seedRecovering(t *testing.T, target systemdTargetName, proxy string) {
+	t.Helper()
+	h.seedOwned(t, target, proxy)
+	journal := h.journal(t)
+	entry := journal.Users[h.user]
+	entry.Phase = openClawPhasePrepared
+	entry.PendingManagedValue = proxy
+	entry.PendingTargets = []string{canonicalTelegramTargetName(target)}
+	if err := h.app.saveOpenClawProxyJournal(journal); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func restoreOpenClawProxyValue(raw []byte, value string) ([]byte, bool, error) {
+	encoded, _ := json.Marshal(value)
+	entry := openClawProxyJournalEntry{OriginalValue: encoded, OriginalPresent: true}
+	return entry.restoredConfig(raw)
+}
+
+func TestOpenClawRestoreTelegramProxyPreservesOtherKeys(t *testing.T) {
 	in := []byte(`{"channels":{"telegram":{"botToken":"SECRET-TOKEN","enabled":true}},"models":{"x":1}}`)
-	out, changed, err := setOpenClawTelegramProxy(in, "http://127.0.0.1:7892")
+	out, changed, err := restoreOpenClawProxyValue(in, "http://127.0.0.1:7892")
 	if err != nil || !changed {
-		t.Fatalf("setOpenClawTelegramProxy: changed=%v err=%v", changed, err)
+		t.Fatalf("restoreOpenClawProxyValue: changed=%v err=%v", changed, err)
 	}
 	tg := parseJSON(t, out)["channels"].(map[string]any)["telegram"].(map[string]any)
 	if tg["proxy"] != "http://127.0.0.1:7892" {
@@ -194,9 +244,9 @@ func TestSetOpenClawTelegramProxyPreservesOtherKeys(t *testing.T) {
 	}
 }
 
-func TestSetOpenClawTelegramProxyIdempotent(t *testing.T) {
+func TestOpenClawRestoreTelegramProxyIdempotent(t *testing.T) {
 	in := []byte(`{"channels":{"telegram":{"proxy":"http://127.0.0.1:7892","botToken":"x"}}}`)
-	out, changed, err := setOpenClawTelegramProxy(in, "http://127.0.0.1:7892")
+	out, changed, err := restoreOpenClawProxyValue(in, "http://127.0.0.1:7892")
 	if err != nil || changed {
 		t.Fatalf("已是同值应 changed=false：changed=%v err=%v", changed, err)
 	}
@@ -205,9 +255,9 @@ func TestSetOpenClawTelegramProxyIdempotent(t *testing.T) {
 	}
 }
 
-func TestSetOpenClawTelegramProxyOverwritesExisting(t *testing.T) {
+func TestOpenClawRestoreTelegramProxyOverwritesExisting(t *testing.T) {
 	in := []byte(`{"channels":{"telegram":{"proxy":"socks5://1.2.3.4:1080","botToken":"x"}}}`)
-	out, changed, err := setOpenClawTelegramProxy(in, "http://127.0.0.1:7892")
+	out, changed, err := restoreOpenClawProxyValue(in, "http://127.0.0.1:7892")
 	if err != nil || !changed {
 		t.Fatalf("不同值应 changed=true：changed=%v err=%v", changed, err)
 	}
@@ -217,7 +267,7 @@ func TestSetOpenClawTelegramProxyOverwritesExisting(t *testing.T) {
 	}
 }
 
-func TestSetOpenClawTelegramProxyPreservesJSON5CommentsAndFormatting(t *testing.T) {
+func TestOpenClawRestoreTelegramProxyPreservesJSON5CommentsAndFormatting(t *testing.T) {
 	in := []byte("{\n" +
 		"  // keep this top-level comment\n" +
 		"  channels: {\n" +
@@ -228,7 +278,7 @@ func TestSetOpenClawTelegramProxyPreservesJSON5CommentsAndFormatting(t *testing.
 		"  },\n" +
 		"  counter: 0xdecaf,\n" +
 		"}\n")
-	out, changed, err := setOpenClawTelegramProxy(in, "http://127.0.0.1:7892")
+	out, changed, err := restoreOpenClawProxyValue(in, "http://127.0.0.1:7892")
 	if err != nil || !changed {
 		t.Fatalf("set JSON5 proxy: changed=%v err=%v", changed, err)
 	}
@@ -245,7 +295,7 @@ func TestSetOpenClawTelegramProxyPreservesJSON5CommentsAndFormatting(t *testing.
 	if err != nil || !proxyStateMatchesString(value, present, "http://127.0.0.1:7892") {
 		t.Fatalf("JSON5 proxy not injected: value=%s present=%v err=%v", value, present, err)
 	}
-	restored, changed, err := replaceOpenClawTelegramProxyRawWithStructure(out, nil, false, true, true, true)
+	restored, changed, err := setOpenClawJSON5ProxySource(out, nil, nil, false, true, true, true)
 	if err != nil || !changed {
 		t.Fatalf("restore JSON5 proxy: changed=%v err=%v", changed, err)
 	}
@@ -265,7 +315,7 @@ func TestOpenClawJSON5JournalRoundTripPreservesOriginalLexeme(t *testing.T) {
 		"}\r\n"
 	h := newOpenClawTestHarness(t, initial)
 	target := h.target("openclaw-json5.service")
-	h.applyAndCommit(t, target, "http://127.0.0.1:7892")
+	h.seedOwned(t, target, "http://127.0.0.1:7892")
 	entry := h.journal(t).Users[h.user]
 	if entry == nil || entry.OriginalLexeme != "'socks5://original.example:1080'" {
 		t.Fatalf("JSON5 original lexeme was not journaled: %+v", entry)
@@ -295,11 +345,11 @@ func TestOpenClawJSON5RejectsEffectiveAccountProxyAndDuplicateManagedKeys(t *tes
     },
   },
 }`)
-	if _, _, err := setOpenClawTelegramProxy(accountOverride, "http://127.0.0.1:7892"); err == nil || !strings.Contains(err.Error(), "账号级 proxy") {
+	if err := rejectOpenClawAccountProxyOverrides(accountOverride); err == nil || !strings.Contains(err.Error(), "账号级 proxy") {
 		t.Fatalf("JSON5 account-level proxy was not rejected: %v", err)
 	}
 	duplicate := []byte(`{channels:{telegram:{proxy:'http://first',proxy:'http://second'}}}`)
-	if _, _, err := setOpenClawTelegramProxy(duplicate, "http://127.0.0.1:7892"); err == nil || !strings.Contains(err.Error(), "重复定义") {
+	if _, _, err := restoreOpenClawProxyValue(duplicate, "http://127.0.0.1:7892"); err == nil || !strings.Contains(err.Error(), "重复定义") {
 		t.Fatalf("duplicate managed key was not rejected: %v", err)
 	}
 }
@@ -327,11 +377,11 @@ func TestOpenClawProxyNullRoundTripAndNumericPrecision(t *testing.T) {
 	if err != nil || !present || !bytes.Equal(original, []byte("null")) {
 		t.Fatalf("proxy null state lost: value=%s present=%v err=%v", original, present, err)
 	}
-	out, changed, err := setOpenClawTelegramProxy(in, "http://127.0.0.1:7892")
+	out, changed, err := restoreOpenClawProxyValue(in, "http://127.0.0.1:7892")
 	if err != nil || !changed {
 		t.Fatalf("set from null failed: changed=%v err=%v", changed, err)
 	}
-	restored, changed, err := replaceOpenClawTelegramProxyRaw(out, original, true)
+	restored, changed, err := setOpenClawJSON5ProxySource(out, original, original, true, false, false, false)
 	if err != nil || !changed {
 		t.Fatalf("restore null failed: changed=%v err=%v", changed, err)
 	}
@@ -350,11 +400,11 @@ func TestOpenClawRejectsNullContainersButAllowsNullProxy(t *testing.T) {
 		`{"channels":null}`,
 		`{"channels":{"telegram":null}}`,
 	} {
-		if _, _, err := setOpenClawTelegramProxy([]byte(raw), "http://127.0.0.1:7892"); err == nil {
+		if _, _, err := restoreOpenClawProxyValue([]byte(raw), "http://127.0.0.1:7892"); err == nil {
 			t.Fatalf("container null should be rejected: %s", raw)
 		}
 	}
-	if _, _, err := setOpenClawTelegramProxy([]byte(`{"channels":{"telegram":{"proxy":null}}}`), "http://127.0.0.1:7892"); err != nil {
+	if _, _, err := restoreOpenClawProxyValue([]byte(`{"channels":{"telegram":{"proxy":null}}}`), "http://127.0.0.1:7892"); err != nil {
 		t.Fatalf("proxy null should be a restorable value: %v", err)
 	}
 }
@@ -414,144 +464,13 @@ func TestOpenClawJournalRejectsLegacyEntryWithoutIdentity(t *testing.T) {
 	}
 }
 
-func TestOpenClawApplyCrashBoundariesAreReplayable(t *testing.T) {
-	const proxy = "http://127.0.0.1:7892"
-
-	t.Run("journal write fails before config change", func(t *testing.T) {
-		h := newOpenClawTestHarness(t, `{}`)
-		target := h.target("openclaw-journal.service")
-		h.failNextJournal = errors.New("journal write failed")
-		if _, _, err := h.app.applyOpenClawTelegramProxy(target, proxy); err == nil {
-			t.Fatal("journal failure must abort apply")
-		}
-		if got := strings.TrimSpace(string(h.config(t))); got != `{}` {
-			t.Fatalf("config changed without durable ownership: %s", got)
-		}
-		h.applyAndCommit(t, target, proxy)
-	})
-
-	t.Run("config write fails after prepared journal", func(t *testing.T) {
-		h := newOpenClawTestHarness(t, `{}`)
-		target := h.target("openclaw-config.service")
-		h.failNextCAS = errors.New("config write failed")
-		if _, _, err := h.app.applyOpenClawTelegramProxy(target, proxy); err == nil {
-			t.Fatal("config failure must be reported")
-		}
-		entry := h.journal(t).Users[h.user]
-		if entry == nil || entry.Phase != openClawPhasePrepared || !containsString(entry.PendingTargets, canonicalTelegramTargetName(target)) {
-			t.Fatalf("prepared ownership was not retained: %+v", entry)
-		}
-		if got := strings.TrimSpace(string(h.config(t))); got != `{}` {
-			t.Fatalf("failed CAS changed config: %s", got)
-		}
-		h.applyAndCommit(t, target, proxy)
-	})
-
-	t.Run("process crashes after config before restart", func(t *testing.T) {
-		h := newOpenClawTestHarness(t, `{}`)
-		target := h.target("openclaw-process-crash.service")
-		managed, changed, err := h.app.applyOpenClawTelegramProxy(target, proxy)
-		if err != nil || !managed || !changed {
-			t.Fatalf("initial apply: managed=%v changed=%v err=%v", managed, changed, err)
-		}
-		// A new App models a new process. Seeing the desired config is insufficient:
-		// prepared ownership forces the caller to replay the service restart.
-		h.app = NewApp(h.app.cfg)
-		managed, changed, err = h.app.applyOpenClawTelegramProxy(target, proxy)
-		if err != nil || !managed || !changed {
-			t.Fatalf("crash replay: managed=%v changed=%v err=%v", managed, changed, err)
-		}
-		entry := h.journal(t).Users[h.user]
-		if entry == nil || entry.Phase != openClawPhasePrepared || len(entry.PendingTargets) != 1 || entry.PendingTargets[0] != canonicalTelegramTargetName(target) {
-			t.Fatalf("restart was not replayed: entry=%+v", entry)
-		}
-		if err := h.app.commitOpenClawTelegramProxyApply(target); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	t.Run("restart failure retains pending ownership", func(t *testing.T) {
-		h := newOpenClawTestHarness(t, `{}`)
-		target := h.target("openclaw-restart.service")
-		if _, _, err := h.app.applyOpenClawTelegramProxy(target, proxy); err != nil {
-			t.Fatal(err)
-		}
-		// A failed restart means commit is deliberately not called.
-		entry := h.journal(t).Users[h.user]
-		if entry == nil || entry.Phase != openClawPhasePrepared || len(entry.PendingTargets) != 1 {
-			t.Fatalf("restart failure lost ownership: %+v", entry)
-		}
-		if err := h.app.commitOpenClawTelegramProxyApply(target); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	t.Run("commit write failure is retryable", func(t *testing.T) {
-		h := newOpenClawTestHarness(t, `{}`)
-		target := h.target("openclaw-commit.service")
-		if _, _, err := h.app.applyOpenClawTelegramProxy(target, proxy); err != nil {
-			t.Fatal(err)
-		}
-		h.failNextJournal = errors.New("commit journal failed")
-		if err := h.app.commitOpenClawTelegramProxyApply(target); err == nil {
-			t.Fatal("commit write failure must be reported")
-		}
-		entry := h.journal(t).Users[h.user]
-		if entry == nil || entry.Phase != openClawPhasePrepared || len(entry.PendingTargets) != 1 {
-			t.Fatalf("failed commit lost pending ownership: %+v", entry)
-		}
-		if err := h.app.commitOpenClawTelegramProxyApply(target); err != nil {
-			t.Fatalf("commit retry failed: %v", err)
-		}
-	})
-}
-
-func TestOpenClawPortChangeMultiTargetPartialRestart(t *testing.T) {
-	h := newOpenClawTestHarness(t, `{"channels":{"telegram":{"botToken":"secret"}}}`)
-	first := h.target("openclaw-first.service")
-	second := h.target("openclaw-second.service")
-	const oldProxy = "http://127.0.0.1:7892"
-	const newProxy = "http://127.0.0.1:8892"
-	h.applyAndCommit(t, first, oldProxy)
-	h.applyAndCommit(t, second, oldProxy)
-
-	managed, changed, err := h.app.applyOpenClawTelegramProxy(first, newProxy)
-	if err != nil || !managed || !changed {
-		t.Fatalf("port change apply: managed=%v changed=%v err=%v", managed, changed, err)
-	}
-	entry := h.journal(t).Users[h.user]
-	if entry == nil || entry.Phase != openClawPhasePrepared || entry.PendingManagedValue != newProxy || len(entry.PendingTargets) != 2 {
-		t.Fatalf("port change did not enqueue every target: %+v", entry)
-	}
-
-	// The first restart succeeds and commits, while the second fails. Ownership
-	// must stay prepared until that second service has loaded the new port.
-	if err := h.app.commitOpenClawTelegramProxyApply(first); err != nil {
-		t.Fatal(err)
-	}
-	entry = h.journal(t).Users[h.user]
-	if entry == nil || entry.Phase != openClawPhasePrepared || len(entry.PendingTargets) != 1 || entry.PendingTargets[0] != canonicalTelegramTargetName(second) {
-		t.Fatalf("partial restart committed too early: %+v", entry)
-	}
-	if entry.ManagedValue != oldProxy || entry.PendingManagedValue != newProxy || len(entry.Targets) != 2 {
-		t.Fatalf("partial restart lost old/new ownership: %+v", entry)
-	}
-	if err := h.app.commitOpenClawTelegramProxyApply(second); err != nil {
-		t.Fatal(err)
-	}
-	entry = h.journal(t).Users[h.user]
-	if entry == nil || entry.Phase != openClawPhaseActive || entry.ManagedValue != newProxy || len(entry.PendingTargets) != 0 {
-		t.Fatalf("final target did not activate new port: %+v", entry)
-	}
-}
-
 func TestOpenClawRestoreConcurrentChangeKeepsOwnership(t *testing.T) {
 	const original = "socks5://original.example:1080"
 	const managed = "http://127.0.0.1:7892"
 	const userValue = "socks5://user-change.example:2080"
 	h := newOpenClawTestHarness(t, `{"channels":{"telegram":{"proxy":"`+original+`","botToken":"secret"}}}`)
 	target := h.target("openclaw-restore.service")
-	h.applyAndCommit(t, target, managed)
+	h.seedOwned(t, target, managed)
 
 	restart, err := h.app.prepareRestoreOpenClawTelegramProxy(target)
 	if err != nil || !restart {
@@ -593,7 +512,7 @@ func TestOpenClawIdentityDriftPreservesConfigJournalAndService(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{"channels":{"telegram":{"botToken":"secret"}}}`)
 	target := h.target("openclaw-identity-drift.service")
 	const proxy = "http://127.0.0.1:7892"
-	h.applyAndCommit(t, target, proxy)
+	h.seedOwned(t, target, proxy)
 	before := append([]byte(nil), h.config(t)...)
 
 	oldUserExists := telegramUserUnitExists
@@ -616,7 +535,7 @@ func TestOpenClawIdentityDriftPreservesConfigJournalAndService(t *testing.T) {
 	h.identity.UIDText = "4242"
 	h.identity.Home = t.TempDir()
 
-	_, err := h.app.cleanupManagedOpenClawTargets(target, true)
+	_, err := h.app.cleanupManagedOpenClawTargets(target)
 	if err == nil || !strings.Contains(err.Error(), "身份已变化") {
 		t.Fatalf("identity drift was not rejected: %v", err)
 	}
@@ -636,7 +555,7 @@ func TestOpenClawMissingMainRecoversLatestBackup(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{}`)
 	target := h.target("openclaw-backup.service")
 	const proxy = "http://127.0.0.1:7892"
-	h.applyAndCommit(t, target, proxy)
+	h.seedOwned(t, target, proxy)
 	if err := os.Remove(h.app.openClawJournalPath()); err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +567,7 @@ func TestOpenClawMissingMainRecoversLatestBackup(t *testing.T) {
 
 func TestOpenClawJournalWritesMatchingGeneratedCopies(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{}`)
-	h.applyAndCommit(t, h.target("openclaw-matching-copies.service"), "http://127.0.0.1:7892")
+	h.seedOwned(t, h.target("openclaw-matching-copies.service"), "http://127.0.0.1:7892")
 	mainJournal := readOpenClawJournalCopy(t, h.app.openClawJournalPath())
 	backupJournal := readOpenClawJournalCopy(t, h.app.openClawJournalBackupPath())
 	if mainJournal.Generation == 0 || !reflect.DeepEqual(mainJournal, backupJournal) {
@@ -668,7 +587,7 @@ func TestOpenClawJournalSelectsNewerValidCopy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newOpenClawTestHarness(t, `{}`)
 			target := h.target("openclaw-ahead.service")
-			h.applyAndCommit(t, target, "http://127.0.0.1:7892")
+			h.seedOwned(t, target, "http://127.0.0.1:7892")
 			path := tc.selectPath(h.app)
 			ahead := readOpenClawJournalCopy(t, path)
 			ahead.Generation++
@@ -688,7 +607,7 @@ func TestOpenClawJournalSelectsNewerValidCopy(t *testing.T) {
 
 func TestOpenClawJournalRejectsEqualGenerationSplitBrain(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{}`)
-	h.applyAndCommit(t, h.target("openclaw-split-brain.service"), "http://127.0.0.1:7892")
+	h.seedOwned(t, h.target("openclaw-split-brain.service"), "http://127.0.0.1:7892")
 	backup := readOpenClawJournalCopy(t, h.app.openClawJournalBackupPath())
 	backup.Users[h.user].ManagedValue = "http://127.0.0.1:8892"
 	writeOpenClawJournalCopy(t, h.app.openClawJournalBackupPath(), backup)
@@ -700,7 +619,7 @@ func TestOpenClawJournalRejectsEqualGenerationSplitBrain(t *testing.T) {
 func TestOpenClawJournalMainWriteFailureRecoversAheadBackup(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{}`)
 	target := h.target("openclaw-main-write-failure.service")
-	h.applyAndCommit(t, target, "http://127.0.0.1:7892")
+	h.seedOwned(t, target, "http://127.0.0.1:7892")
 	journal := h.journal(t)
 	journal.Users[h.user].ManagedValue = "http://127.0.0.1:8892"
 	wantGeneration := journal.Generation + 1
@@ -743,7 +662,7 @@ func TestOpenClawJournalRejectsGenerationOverflow(t *testing.T) {
 func TestOpenClawJournalRejectsUnreadableOversizeBeforeWrite(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{}`)
 	target := h.target("openclaw-oversize-journal.service")
-	h.applyAndCommit(t, target, "http://127.0.0.1:7892")
+	h.seedOwned(t, target, "http://127.0.0.1:7892")
 	journal := h.journal(t)
 	originalGeneration := journal.Generation
 	journal.Users[h.user].ManagedValue = strings.Repeat("x", int(maxOpenClawJournalBytes))
@@ -771,47 +690,51 @@ func TestOpenClawCASChangePreservesUserConfigAndOwnership(t *testing.T) {
 	const managed = "http://127.0.0.1:7892"
 	const userValue = "socks5://user-race.example:1080"
 	userConfig := []byte(`{"channels":{"telegram":{"proxy":"` + userValue + `"}}}`)
+	h.seedOwned(t, target, managed)
 	h.beforeNextCAS = func() {
 		if err := os.WriteFile(h.configPath, userConfig, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := h.app.applyOpenClawTelegramProxy(target, managed); !errors.Is(err, errUserFileChanged) {
+	if _, err := h.app.prepareRestoreOpenClawTelegramProxy(target); !errors.Is(err, errUserFileChanged) {
 		t.Fatalf("CAS race error = %v, want %v", err, errUserFileChanged)
 	}
 	if got := h.config(t); !bytes.Equal(got, userConfig) {
 		t.Fatalf("CAS race overwrote user config: %s", got)
 	}
 	entry := h.journal(t).Users[h.user]
-	if entry == nil || entry.Phase != openClawPhasePrepared || len(entry.PendingTargets) != 1 {
+	if entry == nil || entry.Phase != openClawPhaseRestoring {
 		t.Fatalf("CAS race deleted recovery ownership: %+v", entry)
 	}
 }
 
-func TestOpenClawRejectsAccountProxyOverrideBeforeOwnership(t *testing.T) {
-	initial := `{"channels":{"telegram":{"proxy":"http://base.invalid:8080","accounts":{"default":{"proxy":"http://account.invalid:8080"},"other":{"enabled":true}}}}}`
-	h := newOpenClawTestHarness(t, initial)
+func TestOpenClawRejectsAccountProxyOverrideBeforeRelease(t *testing.T) {
+	oldExists := telegramUserUnitExists
+	t.Cleanup(func() { telegramUserUnitExists = oldExists })
+	telegramUserUnitExists = func(string, string) bool { return true }
+	h := newOpenClawTestHarness(t, "{}")
 	target := h.target("openclaw-account-proxy.service")
-	managed, changed, err := h.app.applyOpenClawTelegramProxy(target, "http://127.0.0.1:7892")
-	if err == nil || !strings.Contains(err.Error(), "账号级 proxy") {
-		t.Fatalf("account proxy override was not rejected clearly: managed=%v changed=%v err=%v", managed, changed, err)
+	h.seedOwned(t, target, "http://127.0.0.1:7892")
+	initial := `{"channels":{"telegram":{"proxy":"http://127.0.0.1:7892","accounts":{"default":{"proxy":"http://account.invalid:8080"},"other":{"enabled":true}}}}}`
+	if err := os.WriteFile(h.configPath, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if managed || changed {
-		t.Fatalf("rejected account override was reported as managed: managed=%v changed=%v", managed, changed)
+	if _, err := h.app.planTelegramRelease(newStore()); err == nil || !strings.Contains(err.Error(), "账号级 proxy") {
+		t.Fatalf("account proxy accepted: %v", err)
 	}
-	if got := h.config(t); string(got) != initial {
-		t.Fatalf("rejected account override changed config: %s", got)
-	}
-	if _, statErr := os.Lstat(h.app.openClawJournalPath()); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("rejected account override created ownership journal: %v", statErr)
+	if string(h.config(t)) != initial || h.journal(t).Users[h.user].Phase != openClawPhaseActive {
+		t.Fatal("changed ownership before preflight")
 	}
 }
 
-func TestSetOpenClawProxyAllowsAccountsWithoutProxy(t *testing.T) {
+func TestOpenClawRestoreProxyAllowsAccountsWithoutProxy(t *testing.T) {
 	initial := []byte(`{"channels":{"telegram":{"accounts":{"default":{"enabled":true}}}}}`)
-	out, changed, err := setOpenClawTelegramProxy(initial, "http://127.0.0.1:7892")
+	if err := rejectOpenClawAccountProxyOverrides(initial); err != nil {
+		t.Fatal(err)
+	}
+	out, changed, err := restoreOpenClawProxyValue(initial, "http://127.0.0.1:7892")
 	if err != nil || !changed {
-		t.Fatalf("account without proxy should be managed: changed=%v err=%v", changed, err)
+		t.Fatalf("restoring an account without a proxy failed: changed=%v err=%v", changed, err)
 	}
 	cfg := parseJSON(t, out)
 	telegram := cfg["channels"].(map[string]any)["telegram"].(map[string]any)
@@ -864,7 +787,7 @@ func TestOpenClawAbsentProxyRestoresOriginalContainerStructure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newOpenClawTestHarness(t, tc.initial)
 			target := h.target("openclaw-structure.service")
-			h.applyAndCommit(t, target, "http://127.0.0.1:7892")
+			h.seedOwned(t, target, "http://127.0.0.1:7892")
 			restart, err := h.app.prepareRestoreOpenClawTelegramProxy(target)
 			if err != nil || !restart {
 				t.Fatalf("prepare restore: restart=%v err=%v", restart, err)
@@ -890,25 +813,5 @@ func TestUnitHasOpenClawGatewayMarker(t *testing.T) {
 	guard := "[Unit]\nDescription=OpenClaw xhigh guard\n[Service]\nExecStart=/usr/bin/node /x/guard.mjs\n"
 	if unitHasOpenClawGatewayMarker(guard) {
 		t.Errorf("无 marker 的 guard 不应命中")
-	}
-}
-
-func TestIsOpenClawTargetFallback(t *testing.T) {
-	a := testApp(t)
-	// 用磁盘上不存在的单元名，强制走「定位不到单元 -> 按名前缀回退」分支，结果确定。
-	cases := map[string]bool{
-		"openclaw-gateway-nx-zzz.service": true,
-		"openclaw-nx-zzz.service":         true,
-		"hermes-gateway-nx-zzz.service":   false,
-		"telegram-bot-nx-zzz.service":     false,
-	}
-	for svc, want := range cases {
-		got, err := a.classifyOpenClawTarget(systemdTargetName{Service: svc})
-		if err != nil {
-			t.Fatalf("classifyOpenClawTarget(%q): %v", svc, err)
-		}
-		if got != want {
-			t.Errorf("classifyOpenClawTarget(%q)=%v, want %v", svc, got, want)
-		}
 	}
 }

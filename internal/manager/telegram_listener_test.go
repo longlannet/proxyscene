@@ -14,18 +14,16 @@ func newTelegramListenerRuntime(t *testing.T) *coreRuntimeFixture {
 	t.Helper()
 	withTemporaryNodeLocks(t)
 	f, _, _ := runtimeTransactionFixture(t)
-	discover, inspect := telegramDiscoverTargetNames, telegramInspectPlanUnit
-	t.Cleanup(func() { telegramDiscoverTargetNames, telegramInspectPlanUnit = discover, inspect })
-	telegramDiscoverTargetNames = func() ([]string, error) {
-		t.Fatal("fixed listener scanned gateways")
-		return nil, nil
-	}
+	inspect := telegramInspectPlanUnit
+	t.Cleanup(func() { telegramInspectPlanUnit = inspect })
 	telegramInspectPlanUnit = func(target systemdTargetName, _ *persistedUserIdentity) (telegramPlanUnit, error) {
 		t.Fatalf("fixed listener inspected gateway %v", target)
 		return telegramPlanUnit{}, nil
 	}
 	f.app.cfg.TGHTTPPort, f.app.cfg.TGSocksPort = 17892, 17893
-	f.app.cfg.TGTargetServices = []string{"hermes-gateway"}
+	// Reproduce v0.16.0 defaults saved alongside a fixed listener.
+	f.app.cfg.TGTargetServices = []string{"hermes-gateway", "user:root:hermes-gateway"}
+	f.app.cfg.ManageOpenClawConfig = true
 	f.store.RuntimeConfig = f.app.cfg.runtimeConfig()
 	f.store.SceneEnabled[SceneGlobal] = false
 	f.service = coreServiceState{Load: "loaded", Active: "inactive", Sub: "dead", Enabled: "disabled", NeedReload: "no"}
@@ -76,6 +74,8 @@ func TestTelegramListenerSwitchAndStop(t *testing.T) {
 		{[]string{"telegram", "toggle"}, true, false, 3},
 		{[]string{"tg"}, true, true, 4},
 		{[]string{"tg", "stop"}, false, false, 4},
+		{[]string{"tg", "off"}, true, false, 5},
+		{[]string{"tg", "disable"}, false, false, 5},
 	} {
 		if err := f.app.sceneCommand(tc.command); err != nil {
 			t.Fatalf("%v: %v", tc.command, err)
@@ -119,10 +119,15 @@ func TestTelegramListenerBootRestoresSavedModeAndPorts(t *testing.T) {
 				t.Fatal(err)
 			}
 			boot := NewApp(f.app.cfg)
+			boot.cfg.TGTargetServices = nil
+			boot.cfg.ManageOpenClawConfig = false
 			boot.cfg.TGHTTPPort, boot.cfg.TGSocksPort = 27892, 27893
 			boot.cfg.runtimeOverrides.TGHTTPPort, boot.cfg.runtimeOverrides.TGSocksPort = true, true
 			if err := boot.bootRestore(); err != nil {
 				t.Fatal(err)
+			}
+			if !runtimeConfigsEqual(boot.cfg.runtimeConfig(), f.store.RuntimeConfig) {
+				t.Fatal("boot changed the stored v0.16.0 runtime settings")
 			}
 			if !coreFilesEqual(before, f.file(f.app.cfg.XrayConfig())) || f.restarts != 2 {
 				t.Fatal("boot did not restore the exact saved listener configuration")

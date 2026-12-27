@@ -119,54 +119,6 @@ func elfMachineMatchesRuntime(machine elf.Machine) bool {
 	}
 }
 
-// writeCheckedXrayConfig 先把配置写入临时文件并用 `xray -test` 校验，校验通过后才
-// 原子替换 config.json。这样坏配置（例如某个节点产生 Xray 不接受的 outbound）不会
-// 覆盖上一份可用配置，也使 README 的"配置写入前会进行配置测试"成立。
-func (a *App) writeCheckedXrayConfig(st *Store) (retErr error) {
-	tmp := a.cfg.XrayConfig() + ".new"
-	committed := false
-	defer func() {
-		if committed {
-			return
-		}
-		retErr = errors.Join(retErr, removeXrayTempConfig(tmp, a.cfg.CoreDir))
-	}()
-	if err := a.writeXrayConfigTo(st, tmp); err != nil {
-		return err
-	}
-	if err := a.checkXrayConfigAt(tmp); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, a.cfg.XrayConfig()); err != nil {
-		return err
-	}
-	committed = true
-	// 与 writeFileAtomic 的持久化语义一致：rename 后 fsync 父目录，崩溃后不丢这次改名。
-	return fsyncDir(a.cfg.CoreDir)
-}
-
-func removeXrayTempConfig(path, dir string) error {
-	err := os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("删除未通过校验的 Xray 临时配置失败：%w", err)
-	}
-	if err := fsyncDir(dir); err != nil {
-		return fmt.Errorf("持久化 Xray 临时配置清理失败：%w", err)
-	}
-	return nil
-}
-
-func (a *App) writeXrayConfigTo(st *Store, path string) error {
-	data, err := a.renderXrayConfig(st)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, data, 0o600)
-}
-
 func (a *App) renderXrayConfig(st *Store) ([]byte, error) {
 	if st == nil {
 		st = newStore()
@@ -263,33 +215,10 @@ func (a *App) outboundForScene(st *Store, scene Scene, tag string) (*parsedNode,
 }
 
 func (a *App) checkXrayConfigAt(path string) error {
-	// 必须显式 -format json：临时文件名是 config.json.new，Xray 默认按扩展名推断格式，
-	// 而 ".new" 不是已知格式，会以 "Failed to get format" 报错（exit 23）导致任何场景都无法启用。
-	// proxyscene 始终生成 JSON，固定指定格式既正确又与临时文件名解耦。
+	// Temporary config snapshots are always JSON, regardless of their filename.
 	if err := runQuietLabel("Xray 配置检查", a.cfg.XrayBin(), "run", "-test", "-format", "json", "-config", path); err != nil {
 		return err
 	}
 	fmt.Println("Xray 配置检查通过")
 	return nil
-}
-
-func (a *App) testNode(n Node) error {
-	ctx, cancel := nodeProbeSignalContext()
-	defer cancel()
-	_, err := a.probeNode(ctx, n)
-	return err
-}
-
-func (a *App) testProxy() error {
-	st, err := a.loadStore()
-	if err != nil {
-		return err
-	}
-	if !st.SceneEnabled[SceneGlobal] {
-		return fmt.Errorf("全局代理未开启，请先运行：proxyscene global on")
-	}
-	if st.selectedNodeID(SceneGlobal) == "" {
-		return fmt.Errorf("全局代理没有可用节点，请先添加或选择节点")
-	}
-	return a.diagnoseScenes(st, []Scene{SceneGlobal})
 }

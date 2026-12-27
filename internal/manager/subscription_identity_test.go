@@ -110,25 +110,34 @@ func TestSubscriptionIdentityEquivalentRefreshPreservesNodeAndSelections(t *test
 	}
 }
 
-func TestSubscriptionIdentityEquivalentLinksInSingleResponseAreDeduplicated(t *testing.T) {
+func TestSubscriptionIdentityPreservesNamedAliasesAndCollapsesOnlyExactLinks(t *testing.T) {
 	for protocol, links := range identityTestEquivalentLinks() {
 		t.Run(protocol, func(t *testing.T) {
 			st := newStore()
-			changes, err := reconcileSubscriptions(st, []preparedSubscription{identityTestRefresh(t, reconcileSourceA, links...)})
+			withDuplicate := append(slices.Clone(links), links[0])
+			changes, err := reconcileSubscriptions(st, []preparedSubscription{identityTestRefresh(t, reconcileSourceA, withDuplicate...)})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(st.Nodes) != 1 || changes.Added != 1 || changes.Existing != 0 || changes.Reselected != 0 {
-				t.Fatalf("one connection with several encodings was imported repeatedly: nodes=%d changes=%+v", len(st.Nodes), changes)
+			if len(st.Nodes) != len(links) || changes.Added != len(links) || changes.Existing != 0 || changes.Reselected != 0 {
+				t.Fatalf("expected one row per provider name: nodes=%d changes=%+v", len(st.Nodes), changes)
 			}
-			if st.Nodes[0].RawURL != links[0] || !st.Nodes[0].SubscriptionManaged || !reflect.DeepEqual(st.Nodes[0].SubscriptionIDs, []string{subscriptionID(reconcileSourceA)}) {
-				t.Fatal("deduplication changed the first node or its source ownership")
+			for i, n := range st.Nodes {
+				if n.RawURL != links[i] || !n.SubscriptionManaged || !slices.Equal(n.SubscriptionIDs, []string{subscriptionID(reconcileSourceA)}) {
+					t.Fatal("refresh lost source ownership, display name or order")
+				}
+				if subscriptionNodeIdentity(n.RawURL) != subscriptionNodeIdentity(links[0]) {
+					t.Fatal("fixture must exercise a single outbound under several provider names")
+				}
+			}
+			if _, err := validateStoreSemantics(st); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
 }
 
-func TestSubscriptionIdentityEquivalentSourcesShareOwnership(t *testing.T) {
+func TestSubscriptionIdentityExactLinksShareOwnership(t *testing.T) {
 	links := identityTestEquivalentLinks()["Trojan"]
 	anchor := reconcileTestNode(t, "identity-anchor", false)
 	st := reconcileTestStore(anchor)
@@ -140,7 +149,7 @@ func TestSubscriptionIdentityEquivalentSourcesShareOwnership(t *testing.T) {
 	st.Nodes[1] = shared
 	speed := SpeedResult{NodeID: shared.ID, LatencyMS: 81, Success: true}
 	st.SpeedResults[shared.ID] = speed
-	changes, err := reconcileSubscriptions(st, []preparedSubscription{identityTestRefresh(t, reconcileSourceB, links[1])})
+	changes, err := reconcileSubscriptions(st, []preparedSubscription{identityTestRefresh(t, reconcileSourceB, links[0])})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +178,7 @@ func TestSubscriptionIdentityEquivalentSourcesShareOwnership(t *testing.T) {
 	}
 }
 
-func TestSubscriptionIdentityEquivalentManualNodeRemainsUnmanaged(t *testing.T) {
+func TestSubscriptionIdentityExactManualNodeRemainsUnmanaged(t *testing.T) {
 	links := identityTestEquivalentLinks()["Trojan"]
 	prepared, err := prepareNode(links[0])
 	if err != nil {
@@ -178,7 +187,7 @@ func TestSubscriptionIdentityEquivalentManualNodeRemainsUnmanaged(t *testing.T) 
 	manual := Node{ID: "manual-identity", Name: "my manually saved node", Protocol: prepared.Parsed.Protocol, RawURL: prepared.RawURL}
 	anchor := reconcileTestNode(t, "manual-anchor", false)
 	st := reconcileTestStore(anchor, manual)
-	changes, err := reconcileSubscriptions(st, []preparedSubscription{identityTestRefresh(t, reconcileSourceA, links[1])})
+	changes, err := reconcileSubscriptions(st, []preparedSubscription{identityTestRefresh(t, reconcileSourceA, links[0])})
 	if err != nil {
 		t.Fatal(err)
 	}

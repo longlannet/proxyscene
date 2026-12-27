@@ -34,9 +34,9 @@ unused. An unavailable or inconsistent channel blocks publication.
 
 Checks include module verification, formatting, normal and race tests, static and vulnerability
 analysis, two byte-for-byte matching builds for each of four architectures, and exact archive
-and checksum validation. Disposable Debian systemd tests cover upgrades from v0.8.0, v0.9.2,
-v0.11.0, v0.12.3, v0.13.0, v0.14.0 and v0.15.0, plus safe refusal of v0.7.1 installations lacking historical runtime
-configuration. The workflow retains the `release-set` and `release-notes` artifacts for seven days.
+and checksum validation. Disposable Debian systemd tests cover clean installs, upgrades from the pinned
+previous stable release in `scripts/upgrade-baseline.json`, and interrupted transactions.
+Older release-to-release paths are outside this test matrix. The workflow retains the `release-set` and `release-notes` artifacts for seven days.
 
 After the build and tests, a read-only job uses the `release-mirror` environment to check the
 pinned SSH host key and authenticate the dedicated deployment key without sending a remote command.
@@ -265,7 +265,7 @@ in each application. A different local process could later bind a vacated port.
 Ordinary listener switches do not discover gateways, change their configuration or
 restart them. If a previous release managed Hermes or OpenClaw, prefer running `tg off`
 with **the old version** before upgrading. Otherwise, installation and normal boot
-restore preserve existing management records. Use `tg stop` with v0.14.0 to release them
+restore preserve existing management records. Use `tg stop` with the current manager to release them
 before selecting a listener mode. Removing the last node or uninstalling also triggers
 legacy cleanup. Use a separate management session because cleanup and transaction
 recovery may reload or restart a previously managed gateway.

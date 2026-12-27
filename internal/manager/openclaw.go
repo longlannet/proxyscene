@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"syscall"
 )
 
@@ -69,38 +68,6 @@ type openClawProxyJournalEntry struct {
 	Targets                   []string               `json:"targets"`
 	PendingTargets            []string               `json:"pending_targets,omitempty"`
 	Phase                     string                 `json:"phase"`
-}
-
-// 与自动发现一致地优先用厂商标记判定：定位单元文件、确认带 OPENCLAW_SERVICE_MARKER=openclaw
-// 且 KIND=gateway。只有在单元文件不可定位（例如来自状态文件、单元已被删除）时，才回退到按
-// 单元名前缀 "openclaw" 判定。这样即使某个带标记的 openclaw 网关单元改了名，也不会被误路由到
-// 对它无效的 TELEGRAM_* env 注入。
-func (a *App) classifyOpenClawTarget(t systemdTargetName) (bool, error) {
-	var roots []unitSearchRoot
-	if t.UserMode {
-		identity, err := lookupLocalUserIdentity(t.User)
-		if err != nil {
-			return false, err
-		}
-		roots = userUnitSearchRootSpecsFor(identity.Home, identity.UIDText)
-	} else {
-		for _, root := range systemUnitSearchRoots() {
-			roots = append(roots, unitSearchRoot{Path: root, Manage: true})
-		}
-	}
-	paths := make([]string, 0, len(roots))
-	for _, root := range roots {
-		paths = append(paths, root.Path)
-	}
-	path, ok := effectiveUnitPathInRoots(t.Service, paths)
-	if !ok {
-		return strings.HasPrefix(t.Service, "openclaw"), nil
-	}
-	content, err := readTelegramUnitContentWithDropIns(path, t.Service, roots)
-	if err != nil {
-		return false, err
-	}
-	return unitHasOpenClawGatewayMarker(content), nil
 }
 
 // systemUnitExists 报告某个系统级单元文件是否存在于 systemd 的系统单元搜索目录中。
@@ -354,10 +321,6 @@ func (a *App) saveOpenClawProxyJournal(journal *openClawProxyJournal) error {
 	return nil
 }
 
-func addOpenClawJournalTarget(entry *openClawProxyJournalEntry, target string) {
-	entry.Targets = appendUniqueString(entry.Targets, target)
-}
-
 func removeString(values []string, target string) []string {
 	kept := values[:0]
 	for _, value := range values {
@@ -368,161 +331,7 @@ func removeString(values []string, target string) []string {
 	return kept
 }
 
-// applyOpenClawTelegramProxy durably records ownership before changing the user
-// config. A prepared journal is replayable after a crash; the expected-bytes
-// guard rejects a user/OpenClaw update observed immediately before replacement.
-func (a *App) applyOpenClawTelegramProxy(target systemdTargetName, proxyURL string) (managed, changed bool, err error) {
-	if !target.UserMode {
-		return false, false, fmt.Errorf("OpenClaw 配置接管仅支持用户级目标：%s", target.Service)
-	}
-	user := target.User
-	targetKey := canonicalTelegramTargetName(target)
-	err = withFileLock(a.openClawJournalLockPath(), func() error {
-		journal, err := a.loadOpenClawProxyJournal()
-		if err != nil {
-			return err
-		}
-		entry := journal.Users[user]
-		if entry != nil && entry.Phase == openClawPhaseRestoring {
-			return fmt.Errorf("用户 %s 的 OpenClaw ownership 正在退管，拒绝在应用过程中隐式恢复；请先完成恢复", user)
-		}
-		var identity *persistedUserIdentity
-		if entry == nil {
-			identity, err = capturePersistedUserIdentity(user, openClawLookupUserIdentity)
-		} else {
-			identity = entry.Identity
-			err = verifyOpenClawUserIdentity(user, identity)
-		}
-		if err != nil {
-			return err
-		}
-		if err := openClawValidateTargetRuntime(target, identity); err != nil {
-			return err
-		}
-		path, err := a.openClawConfigPath(user, identity)
-		if err != nil {
-			return err
-		}
-		raw, err := readOpenClawUserConfig(user, identity, path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				fmt.Printf("警告：未找到用户 %s 的 openclaw 配置 %s，跳过 Telegram 代理设置（请确认 openclaw 已安装）\n", user, path)
-				return nil
-			}
-			return err
-		}
-		if err := rejectOpenClawRuntimeConfigSelectors(raw); err != nil {
-			return err
-		}
-		if err := rejectOpenClawAccountProxyOverrides(raw); err != nil {
-			return err
-		}
-		current, present, channelsPresent, telegramPresent, err := openClawTelegramProxyState(raw)
-		if err != nil {
-			return fmt.Errorf("解析 openclaw 配置失败（%s）：%w", path, err)
-		}
-		out, didChange, err := setOpenClawTelegramProxy(raw, proxyURL)
-		if err != nil {
-			return err
-		}
-		if entry == nil {
-			originalLexeme, sourcePresent, err := openClawTelegramProxyLexeme(raw)
-			if err != nil {
-				return fmt.Errorf("读取 openclaw proxy 原始词法值失败（%s）：%w", path, err)
-			}
-			if sourcePresent != present {
-				return fmt.Errorf("读取 openclaw proxy 原始词法值失败（%s）：字段存在状态不一致", path)
-			}
-			entry = &openClawProxyJournalEntry{
-				User:                      user,
-				Identity:                  identity,
-				OriginalValue:             cloneRawMessage(current),
-				OriginalLexeme:            originalLexeme,
-				OriginalPresent:           present,
-				OriginalStructureRecorded: true,
-				OriginalChannelsPresent:   channelsPresent,
-				OriginalTelegramPresent:   telegramPresent,
-				ManagedValue:              proxyURL,
-				PendingManagedValue:       proxyURL,
-				Targets:                   []string{targetKey},
-				PendingTargets:            []string{targetKey},
-				Phase:                     openClawPhasePrepared,
-			}
-			if !a.userFiles.allowsNewOpenClawEntry(entry) {
-				return fmt.Errorf("用户 %s 的 OpenClaw 代理、身份或配置结构在规划后变化，拒绝接管", user)
-			}
-			journal.Users[user] = entry
-			if err := a.saveOpenClawProxyJournal(journal); err != nil {
-				return err
-			}
-			managed = true
-		} else {
-			managed = containsString(entry.Targets, targetKey)
-			if entry.Phase == openClawPhaseActive && entry.ManagedValue == proxyURL {
-				if !proxyStateMatchesString(current, present, entry.ManagedValue) {
-					return fmt.Errorf("用户 %s 的 OpenClaw proxy 已在托管期间被修改，拒绝覆盖", user)
-				}
-				if managed {
-					return nil
-				}
-				addOpenClawJournalTarget(entry, targetKey)
-				entry.PendingTargets = appendUniqueString(entry.PendingTargets, targetKey)
-				entry.PendingManagedValue = proxyURL
-				entry.Phase = openClawPhasePrepared
-				if err := a.saveOpenClawProxyJournal(journal); err != nil {
-					return err
-				}
-				managed = true
-				changed = true
-				return nil
-			}
-
-			acceptable := false
-			switch entry.Phase {
-			case openClawPhaseActive:
-				acceptable = proxyStateMatchesString(current, present, entry.ManagedValue)
-			case openClawPhasePrepared:
-				acceptable = proxyStateMatchesString(current, present, entry.PendingManagedValue) ||
-					proxyStateMatchesString(current, present, entry.ManagedValue)
-				if entry.PendingManagedValue == entry.ManagedValue {
-					acceptable = acceptable || proxyStatesEqual(current, present, entry.OriginalValue, entry.OriginalPresent)
-				}
-			}
-			if !acceptable {
-				return fmt.Errorf("用户 %s 的 OpenClaw proxy 在事务期间发生并发变化，拒绝覆盖", user)
-			}
-			addOpenClawJournalTarget(entry, targetKey)
-			for _, ownedTarget := range entry.Targets {
-				entry.PendingTargets = appendUniqueString(entry.PendingTargets, ownedTarget)
-			}
-			entry.PendingManagedValue = proxyURL
-			entry.Phase = openClawPhasePrepared
-			if err := a.saveOpenClawProxyJournal(journal); err != nil {
-				return err
-			}
-			managed = true
-		}
-
-		if didChange {
-			if err := a.writeOpenClawUserConfigCAS(user, identity, path, raw, out); err != nil {
-				return fmt.Errorf("按预期原值写入 openclaw 配置失败（%s）：%w", path, err)
-			}
-		}
-		// A prepared entry may still need a restart after an interrupted write.
-		changed = true
-		managed = true
-		return nil
-	})
-	if err != nil {
-		return managed, changed, err
-	}
-	if changed {
-		fmt.Printf("已设置用户 %s 的 openclaw channels.telegram.proxy=%s\n", target.User, proxyURL)
-	}
-	return managed, changed, nil
-}
-
-func (a *App) commitOpenClawTelegramProxyApply(target systemdTargetName) error {
+func (a *App) commitRecoveredOpenClawTelegramProxy(target systemdTargetName) error {
 	if !target.UserMode {
 		return nil
 	}
@@ -616,27 +425,6 @@ func (a *App) managedOpenClawTargets(target systemdTargetName) ([]systemdTargetN
 				return err
 			}
 			targets = append(targets, parsed)
-		}
-		return nil
-	})
-	return targets, err
-}
-
-func (a *App) allManagedOpenClawTargets() ([]systemdTargetName, error) {
-	var targets []systemdTargetName
-	err := withFileLock(a.openClawJournalLockPath(), func() error {
-		journal, err := a.loadOpenClawProxyJournal()
-		if err != nil {
-			return err
-		}
-		for _, entry := range journal.Users {
-			for _, name := range entry.Targets {
-				parsed, err := parseSystemdTargetName(name)
-				if err != nil {
-					return err
-				}
-				targets = appendUniqueTelegramTarget(targets, parsed)
-			}
 		}
 		return nil
 	})
@@ -807,22 +595,6 @@ func (a *App) commitOpenClawTelegramProxyRestore(target systemdTargetName) error
 
 // --- 纯函数：openclaw 配置 JSON 的读改（与文件/用户无关，便于测试） ---
 
-// setOpenClawTelegramProxy 设置 channels.telegram.proxy=proxyURL，保留其余字段；
-// 若已是该值则不改（changed=false，返回原始 raw）。
-func setOpenClawTelegramProxy(raw []byte, proxyURL string) (out []byte, changed bool, err error) {
-	if err := rejectOpenClawAccountProxyOverrides(raw); err != nil {
-		return nil, false, err
-	}
-	cur, present, err := openClawTelegramProxyRawValue(raw)
-	if err != nil {
-		return nil, false, err
-	}
-	if proxyStateMatchesString(cur, present, proxyURL) {
-		return raw, false, nil
-	}
-	return replaceOpenClawTelegramProxy(raw, proxyURL, true)
-}
-
 // OpenClaw merges Telegram account config as {...base, ...account}. An
 // account-level proxy therefore overrides channels.telegram.proxy. Until the
 // ownership journal records every account value independently, claiming only
@@ -899,32 +671,12 @@ func openClawTelegramProxyState(raw []byte) (value json.RawMessage, present, cha
 	return openClawJSON5ProxyState(doc)
 }
 
-func replaceOpenClawTelegramProxy(raw []byte, value string, present bool) ([]byte, bool, error) {
-	var encoded json.RawMessage
-	if present {
-		encoded, _ = json.Marshal(value)
-	}
-	return replaceOpenClawTelegramProxyRaw(raw, encoded, present)
-}
-
-func replaceOpenClawTelegramProxyRaw(raw []byte, value json.RawMessage, present bool) ([]byte, bool, error) {
-	return replaceOpenClawTelegramProxyRawWithStructure(raw, value, present, false, false, false)
-}
-
-func replaceOpenClawTelegramProxyRawWithStructure(raw []byte, value json.RawMessage, present, structureRecorded, channelsPresent, telegramPresent bool) ([]byte, bool, error) {
-	return setOpenClawJSON5Proxy(raw, value, present, structureRecorded, channelsPresent, telegramPresent)
-}
-
-func replaceOpenClawTelegramProxySourceWithStructure(raw []byte, value json.RawMessage, source []byte, present, structureRecorded, channelsPresent, telegramPresent bool) ([]byte, bool, error) {
-	return setOpenClawJSON5ProxySource(raw, value, source, present, structureRecorded, channelsPresent, telegramPresent)
-}
-
 func (entry *openClawProxyJournalEntry) restoredConfig(raw []byte) ([]byte, bool, error) {
 	source := []byte(entry.OriginalValue)
 	if entry.OriginalLexeme != "" {
 		source = []byte(entry.OriginalLexeme)
 	}
-	return replaceOpenClawTelegramProxySourceWithStructure(raw, entry.OriginalValue, source,
+	return setOpenClawJSON5ProxySource(raw, entry.OriginalValue, source,
 		entry.OriginalPresent, entry.OriginalStructureRecorded, entry.OriginalChannelsPresent, entry.OriginalTelegramPresent)
 }
 

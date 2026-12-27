@@ -11,7 +11,7 @@ import (
 	"slices"
 )
 
-func captureRuntimeTelegram(beforeApp, candidateApp *App, before, candidate *Store, plan *telegramPlan) (*runtimeTelegramResources, error) {
+func captureRuntimeTelegram(beforeApp *App, before *Store, plan *telegramPlan) (*runtimeTelegramResources, error) {
 	if plan == nil {
 		return nil, errors.New("Telegram资源缺少固定计划")
 	}
@@ -28,81 +28,73 @@ func captureRuntimeTelegram(beforeApp, candidateApp *App, before, candidate *Sto
 	}
 	result := &runtimeTelegramResources{HermesGeneration: hermes.Generation, OpenClawGeneration: claw.Generation}
 	clawUsers := map[string]int{}
-	for groupIndex, group := range [][]plannedTelegramTarget{plan.selected, plan.releases} {
-		for _, item := range group {
-			key := canonicalTelegramTargetName(item.target)
-			if item.openClaw {
-				path, err := beforeApp.openClawConfigPath(item.target.User, item.identity)
-				if err != nil {
-					return nil, err
-				}
-				raw, err := readOpenClawUserConfig(item.target.User, item.identity, path)
-				if err != nil {
-					return nil, err
-				}
-				if !bytes.Equal(raw, item.content) {
-					return nil, errors.New("用户OpenClaw配置在计划后已变化")
-				}
-				if index, ok := clawUsers[item.target.User]; ok {
-					result.OpenClaw[index].Targets = appendUniqueString(result.OpenClaw[index].Targets, key)
-					if item.unit.resolution.State != telegramUnitResolved {
-						result.OpenClaw[index].SkipRestartTargets = appendUniqueString(result.OpenClaw[index].SkipRestartTargets, key)
-					}
-					continue
-				}
-				entry, err := cloneRuntimeValue(claw.Users[item.target.User])
-				if err != nil {
-					return nil, err
-				}
-				value, present, channels, telegram, err := openClawTelegramProxyState(raw)
-				if err != nil {
-					return nil, err
-				}
-				lexeme, _, err := openClawTelegramProxyLexeme(raw)
-				if err != nil {
-					return nil, err
-				}
-				if entry != nil && (entry.Phase != openClawPhaseActive || !proxyStateMatchesString(value, present, entry.ManagedValue)) {
-					return nil, errors.New("用户OpenClaw初始ownership待恢复或实际值不符")
-				}
-				resource := runtimeOpenClawResource{User: item.target.User, Identity: item.identity, Targets: []string{key}, Before: entry, Value: value, Lexeme: lexeme, Present: present, ChannelsPresent: channels, TelegramPresent: telegram}
-				if groupIndex == 0 {
-					resource.AllowedProxy = candidateApp.cfg.HTTPAddr(SceneTelegram)
-				}
-				if item.unit.resolution.State != telegramUnitResolved {
-					resource.SkipRestartTargets = []string{key}
-				}
-				clawUsers[resource.User] = len(result.OpenClaw)
-				result.OpenClaw = append(result.OpenClaw, resource)
-			} else {
-				path, err := beforeApp.telegramManagedArtifactPath(item.target, item.identity)
-				if err != nil {
-					return nil, err
-				}
-				raw, err := readTelegramManagedArtifact(item.target, item.identity, path, maxTelegramManagedContentBytes)
-				missing := errors.Is(err, os.ErrNotExist)
-				if err != nil && !missing {
-					return nil, err
-				}
-				if missing != item.missing || !bytes.Equal(raw, item.content) {
-					return nil, errors.New("网关Hermes drop-in在计划后已变化")
-				}
-				entry, err := cloneRuntimeValue(hermes.Targets[key])
-				if err != nil {
-					return nil, err
-				}
-				if entry != nil && (entry.Phase != telegramPhaseActive || missing || entry.ManagedContent != string(raw)) {
-					return nil, errors.New("网关Hermes初始ownership待恢复或实际文件不符")
-				}
-				resource := runtimeHermesResource{SkipRestart: item.unit.resolution.State != telegramUnitResolved, Target: key, Identity: item.identity, Before: entry, Present: !missing, Content: raw, AllowAbsent: groupIndex == 1 || entry == nil}
-				if groupIndex == 0 {
-					resource.AllowedContent = []byte("[Service]\n" + telegramProxySystemdEnvironmentLines(candidateApp.cfg))
-				}
-				result.Hermes = append(result.Hermes, resource)
+	for _, item := range plan.releases {
+		key := canonicalTelegramTargetName(item.target)
+		if item.openClaw {
+			path, err := beforeApp.openClawConfigPath(item.target.User, item.identity)
+			if err != nil {
+				return nil, err
 			}
+			raw, err := readOpenClawUserConfig(item.target.User, item.identity, path)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(raw, item.content) {
+				return nil, errors.New("用户OpenClaw配置在计划后已变化")
+			}
+			if index, ok := clawUsers[item.target.User]; ok {
+				result.OpenClaw[index].Targets = appendUniqueString(result.OpenClaw[index].Targets, key)
+				if item.unit.resolution.State != telegramUnitResolved {
+					result.OpenClaw[index].SkipRestartTargets = appendUniqueString(result.OpenClaw[index].SkipRestartTargets, key)
+				}
+				continue
+			}
+			entry, err := cloneRuntimeValue(claw.Users[item.target.User])
+			if err != nil {
+				return nil, err
+			}
+			value, present, channels, telegram, err := openClawTelegramProxyState(raw)
+			if err != nil {
+				return nil, err
+			}
+			lexeme, _, err := openClawTelegramProxyLexeme(raw)
+			if err != nil {
+				return nil, err
+			}
+			if entry == nil || entry.Phase != openClawPhaseActive || !proxyStateMatchesString(value, present, entry.ManagedValue) {
+				return nil, errors.New("用户OpenClaw初始ownership待恢复或实际值不符")
+			}
+			resource := runtimeOpenClawResource{User: item.target.User, Identity: item.identity, Targets: []string{key}, Before: entry, Value: value, Lexeme: lexeme, Present: present, ChannelsPresent: channels, TelegramPresent: telegram}
+			if item.unit.resolution.State != telegramUnitResolved {
+				resource.SkipRestartTargets = []string{key}
+			}
+			clawUsers[resource.User] = len(result.OpenClaw)
+			result.OpenClaw = append(result.OpenClaw, resource)
+		} else {
+			path, err := beforeApp.telegramManagedArtifactPath(item.target, item.identity)
+			if err != nil {
+				return nil, err
+			}
+			raw, err := readTelegramManagedArtifact(item.target, item.identity, path, maxTelegramManagedContentBytes)
+			missing := errors.Is(err, os.ErrNotExist)
+			if err != nil && !missing {
+				return nil, err
+			}
+			if missing != item.missing || !bytes.Equal(raw, item.content) {
+				return nil, errors.New("网关Hermes drop-in在计划后已变化")
+			}
+			entry, err := cloneRuntimeValue(hermes.Targets[key])
+			if err != nil {
+				return nil, err
+			}
+			if entry == nil || entry.Phase != telegramPhaseActive || missing || entry.ManagedContent != string(raw) {
+				return nil, errors.New("网关Hermes初始ownership待恢复或实际文件不符")
+			}
+			resource := runtimeHermesResource{SkipRestart: item.unit.resolution.State != telegramUnitResolved, Target: key, Identity: item.identity, Before: entry, Present: !missing, Content: raw, AllowAbsent: true}
+			result.Hermes = append(result.Hermes, resource)
 		}
 	}
-	for _, target := range append(slices.Clone(plan.legacyHandoffs), plan.legacyReleases...) {
+	for _, target := range plan.legacyReleases {
 		key := canonicalTelegramTargetName(target)
 		if target.UserMode || before == nil || before.RuntimeConfig == nil || !containsString(before.TelegramTargets, key) {
 			return nil, errors.New("旧Telegram资源缺少历史系统目标ownership")
@@ -405,7 +397,7 @@ func compensateRuntimeHermes(app *App, snapshot *runtimeTelegramResources, item 
 			return err
 		}
 		if !item.SkipRestart && telegramTargetUnitInstalled(target) {
-			return app.commitHermesTelegramApply(target)
+			return app.commitRecoveredHermesTelegramProxy(target)
 		}
 		journal, err = app.loadTelegramProxyJournal()
 		if err != nil {
@@ -482,24 +474,6 @@ func runtimeOpenClawEntryAllowed(item *runtimeOpenClawResource, entry *openClawP
 	return true
 }
 
-// The user may have edited the proxy between validating the entire plan
-// and acquiring this user's journal lock. Reuse the recovery checks for
-// identity, target, exact original lexeme and enclosing JSON5 structure.
-func (tx *runtimeUserFiles) allowsNewOpenClawEntry(entry *openClawProxyJournalEntry) bool {
-	if tx == nil {
-		return true
-	}
-	if snapshot := tx.resources.Telegram; snapshot != nil {
-		for i := range snapshot.OpenClaw {
-			item := &snapshot.OpenClaw[i]
-			if item.User == entry.User {
-				return item.Before == nil && item.AllowedProxy == entry.ManagedValue && runtimeOpenClawEntryAllowed(item, entry)
-			}
-		}
-	}
-	return false
-}
-
 func compensateRuntimeOpenClaw(app *App, snapshot *runtimeTelegramResources, item *runtimeOpenClawResource) error {
 	if err := verifyOpenClawUserIdentity(item.User, item.Identity); err != nil {
 		return err
@@ -539,7 +513,7 @@ func compensateRuntimeOpenClaw(app *App, snapshot *runtimeTelegramResources, ite
 	if sameValue && reflect.DeepEqual(entry, item.Before) {
 		return nil
 	}
-	desired, changed, err := replaceOpenClawTelegramProxySourceWithStructure(raw, item.Value, []byte(item.Lexeme), item.Present, true, item.ChannelsPresent, item.TelegramPresent)
+	desired, changed, err := setOpenClawJSON5ProxySource(raw, item.Value, []byte(item.Lexeme), item.Present, true, item.ChannelsPresent, item.TelegramPresent)
 	if err != nil {
 		return err
 	}
@@ -606,7 +580,7 @@ func compensateRuntimeOpenClaw(app *App, snapshot *runtimeTelegramResources, ite
 			return err
 		}
 		if item.Before != nil {
-			if err := app.commitOpenClawTelegramProxyApply(target); err != nil {
+			if err := app.commitRecoveredOpenClawTelegramProxy(target); err != nil {
 				return err
 			}
 		}

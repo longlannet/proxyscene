@@ -61,3 +61,84 @@ func (a *App) diagnoseScenes(st *Store, scenes []Scene) error {
 	fmt.Println("所列检测项目全部通过。")
 	return nil
 }
+
+// A diagnostic scope names HTTP listeners. "default" is a selection policy,
+// not a listener, and must not silently fall back to the global proxy.
+func diagnosticScope(args []string) (string, error) {
+	if len(args) == 0 {
+		return "global", nil
+	}
+	if len(args) == 1 {
+		switch scope := normalizeScope(args[0]); scope {
+		case "global", "dev", "telegram", "all":
+			return scope, nil
+		}
+	}
+	return "", fmt.Errorf("用法：proxyscene test [global|dev|telegram|all]")
+}
+
+func diagnosticScenes(st *Store, scope string) ([]Scene, error) {
+	var scenes []Scene
+	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
+		if scope != "all" && scope != string(scene) {
+			continue
+		}
+		if !st.SceneEnabled[scene] {
+			mode := "已关闭"
+			if scene == SceneTelegram {
+				mode = telegramMode(st)
+			}
+			if scope != "all" {
+				return nil, fmt.Errorf("%s%s，未检测代理入口", menuSceneName(scene), mode)
+			}
+			fmt.Printf("%s%s，跳过代理检测。\n", menuSceneName(scene), mode)
+			continue
+		}
+		if st.selectedNodeID(scene) == "" {
+			return nil, fmt.Errorf("%s没有可用节点，请先添加或选择节点", menuSceneName(scene))
+		}
+		scenes = append(scenes, scene)
+	}
+	if len(scenes) == 0 {
+		return nil, fmt.Errorf("没有已开启的代理场景可检测")
+	}
+	return scenes, nil
+}
+
+func (a *App) testProxy(args []string) error {
+	scope, err := diagnosticScope(args)
+	if err != nil {
+		return err
+	}
+	// Load the installed ports without mutating the interactive session's
+	// explicit settings for future edits.
+	live := NewApp(a.cfg)
+	st, err := live.loadStoreForBoot()
+	if err != nil {
+		return err
+	}
+	scenes, err := diagnosticScenes(st, scope)
+	if err != nil {
+		return err
+	}
+	return live.diagnoseScenes(st, scenes)
+}
+
+func (a *App) testProxyMenu() error {
+	choice, err := menuInput("检测 HTTP 入口  1. 全局  2. 开发  3. Telegram  4. 全部已启用  0. 返回 [0-4，回车测全部，q 返回]: ")
+	if err != nil || choice == "0" {
+		return err
+	}
+	switch choice {
+	case "1":
+		return a.testProxy([]string{"global"})
+	case "2":
+		return a.testProxy([]string{"dev"})
+	case "3":
+		return a.testProxy([]string{"telegram"})
+	case "4", "":
+		return a.testProxy([]string{"all"})
+	default:
+		return fmt.Errorf("无效选项，请输入 0-4")
+	}
+}

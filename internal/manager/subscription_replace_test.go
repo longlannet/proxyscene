@@ -48,8 +48,6 @@ func TestSubscriptionReplaceTenWithFifteenWithoutAccumulating(t *testing.T) {
 				gotURLs = append(gotURLs, node.RawURL)
 			}
 		}
-		slices.Sort(gotURLs)
-		slices.Sort(wantURLs)
 		if !slices.Equal(gotURLs, wantURLs) {
 			t.Fatalf("round %d: subscription must equal the complete new list", round)
 		}

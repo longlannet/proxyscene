@@ -1,0 +1,7 @@
+{
+  "tag": "v0.16.0",
+  "go_version": "1.27.5",
+  "commit": "e0d0c69f2907908864e18e33acf7c97acaa508b2",
+  "release_id": 499522583,
+  "amd64_bundle_sha256": "ad799d430815766352c6dede91ebd8b3158973a2f70c09a8e9c500bccc9e66a7"
+}

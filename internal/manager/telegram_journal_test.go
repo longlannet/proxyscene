@@ -156,101 +156,39 @@ func (h *telegramJournalTestHarness) journal(t *testing.T) *telegramProxyJournal
 	return journal
 }
 
-func TestHermesJournalPreparedBeforeArtifactWriteAndReplaysCrash(t *testing.T) {
-	h := newTelegramJournalTestHarness(t)
-	target := h.target()
-	oldWrite := telegramCreateSystemArtifact
-	writes := 0
-	telegramCreateSystemArtifact = func(path string, data []byte, perm os.FileMode) error {
-		writes++
-		if writes == 1 {
-			return errors.New("simulated crash before artifact write")
+// Build an old, already-owned drop-in directly inside the harness. The
+// fixed listener cannot create these files or take over a gateway.
+func (h *telegramJournalTestHarness) seedLegacyHermes(t *testing.T, app *App, target systemdTargetName) {
+	t.Helper()
+	var id *persistedUserIdentity
+	if target.UserMode {
+		var err error
+		id, err = capturePersistedUserIdentity(target.User, telegramLookupUserIdentity)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return oldWrite(path, data, perm)
 	}
-
-	applied, err := h.app.applyTelegram(newStore(), []systemdTargetName{target})
-	if err == nil || len(applied) != 1 {
-		t.Fatalf("failed write must retain durable prepared ownership: applied=%v err=%v", applied, err)
-	}
-	entry := h.journal(t).Targets[canonicalTelegramTargetName(target)]
-	if entry == nil || entry.Phase != telegramPhasePrepared {
-		t.Fatalf("journal was not prepared before failed write: %+v", entry)
-	}
-	if _, err := os.Lstat(h.systemPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("failed artifact write unexpectedly created file: %v", err)
-	}
-
-	applied, err = h.app.applyTelegram(newStore(), []systemdTargetName{target})
-	if err != nil || len(applied) != 1 {
-		t.Fatalf("prepared crash replay failed: applied=%v err=%v", applied, err)
-	}
-	entry = h.journal(t).Targets[canonicalTelegramTargetName(target)]
-	if entry == nil || entry.Phase != telegramPhaseActive || entry.PendingManagedContent != "" {
-		t.Fatalf("replayed journal did not commit active: %+v", entry)
-	}
-}
-
-func TestHermesCommitRuntimeValidatorReceivesExpectedProxy(t *testing.T) {
-	h := newTelegramJournalTestHarness(t)
-	var events []string
-	telegramValidateHermesTarget = func(_ systemdTargetName, _ *persistedUserIdentity, expected string) error {
-		events = append(events, "validate:"+expected)
-		return nil
-	}
-	systemctlRun = func(_ string, args ...string) error {
-		events = append(events, strings.Join(args, " "))
-		return nil
-	}
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{h.target()}); err != nil {
+	path, err := app.telegramManagedArtifactPath(target, id)
+	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		"validate:", // read-only plan
-		"validate:", // plan revalidation before execution
-		"validate:", // artifact preparation
-		"daemon-reload",
-		"validate:http://127.0.0.1:7892",
-		"try-restart -- hermes-journal-test.service",
-		"validate:http://127.0.0.1:7892",
+	rel, err := filepath.Rel(h.dir, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		t.Fatalf("legacy artifact outside test directory: %q", path)
 	}
-	if !slices.Equal(events, want) {
-		t.Fatalf("runtime validation order=%q, want %q", events, want)
+	content := "[Service]\n" + telegramProxySystemdEnvironmentLines(app.cfg)
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestHermesPreRestartValidationFailureSkipsRestart(t *testing.T) {
-	h := newTelegramJournalTestHarness(t)
-	validations := 0
-	telegramValidateHermesTarget = func(_ systemdTargetName, _ *persistedUserIdentity, expected string) error {
-		validations++
-		if expected != "" {
-			return errors.New("late drop-in overrides managed proxy")
-		}
-		return nil
+	journal, err := app.loadTelegramProxyJournal()
+	if err != nil {
+		t.Fatal(err)
 	}
-	reloads := 0
-	restarts := 0
-	systemctlRun = func(_ string, args ...string) error {
-		if slices.Equal(args, []string{"daemon-reload"}) {
-			reloads++
-		}
-		if len(args) > 0 && args[0] == "try-restart" {
-			restarts++
-		}
-		return nil
-	}
-
-	applied, err := h.app.applyTelegram(newStore(), []systemdTargetName{h.target()})
-	if err == nil || len(applied) != 1 {
-		t.Fatalf("pre-restart validation failure must be reported: applied=%v err=%v", applied, err)
-	}
-	if validations != 4 || reloads != 1 || restarts != 0 {
-		t.Fatalf("validation/reload/restart counts=%d/%d/%d", validations, reloads, restarts)
-	}
-	entry := h.journal(t).Targets[canonicalTelegramTargetName(h.target())]
-	if entry == nil || entry.Phase != telegramPhasePrepared {
-		t.Fatalf("failed pre-restart validation lost prepared ownership: %+v", entry)
+	key := canonicalTelegramTargetName(target)
+	journal.Targets[key] = &telegramProxyJournalEntry{Target: key, Artifact: telegramArtifactForTarget(target),
+		Identity: id, Phase: telegramPhaseActive, ManagedContent: content}
+	if err := app.saveTelegramProxyJournal(journal); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -265,9 +203,9 @@ func TestTelegramSystemArtifactCreateDoesNotReplaceConcurrentFile(t *testing.T) 
 		return realCreate(path, data, perm)
 	}
 
-	applied, err := h.app.applyTelegram(newStore(), []systemdTargetName{h.target()})
-	if !errors.Is(err, errTelegramSystemArtifactChanged) || len(applied) != 1 {
-		t.Fatalf("concurrent create error=%v applied=%v", err, applied)
+	err := writeTelegramManagedArtifact(h.target(), nil, h.systemPath, nil, true, []byte("restored"))
+	if !errors.Is(err, errTelegramSystemArtifactChanged) {
+		t.Fatalf("unexpected create failure: %v", err)
 	}
 	got, readErr := os.ReadFile(h.systemPath)
 	if readErr != nil || !slices.Equal(got, operator) {
@@ -380,9 +318,7 @@ func TestTelegramSystemArtifactRemoveCASReplaysClaimedFileAfterCrash(t *testing.
 func TestHermesCleanupSystemArtifactCASRejectsPostReadReplacement(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	operator := []byte("[Service]\nEnvironment=\"TELEGRAM_PROXY=http://operator.invalid:9999\"\n")
 	telegramRemoveSystemArtifact = func(path string, expected [][]byte) (bool, error) {
 		if err := os.WriteFile(path, operator, 0o644); err != nil {
@@ -408,9 +344,7 @@ func TestHermesCleanupSystemArtifactCASRejectsPostReadReplacement(t *testing.T) 
 func TestHermesCleanupRejectsOperatorReplacedUnitBeforeRemovingDropIn(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	wantContent, err := os.ReadFile(h.systemPath)
 	if err != nil {
 		t.Fatal(err)
@@ -443,9 +377,7 @@ func TestHermesCleanupRejectsOperatorReplacedUnitBeforeRemovingDropIn(t *testing
 func TestHermesCleanupPostReloadValidationFailureRestoresDropIn(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	wantContent, err := os.ReadFile(h.systemPath)
 	if err != nil {
 		t.Fatal(err)
@@ -500,9 +432,7 @@ func TestTelegramProxyFromManagedContent(t *testing.T) {
 func TestTelegramJournalRejectsEqualGenerationSplitBrain(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	backup, err := readTelegramJournalFile(h.app.telegramProxyJournalBackupPath())
 	if err != nil {
 		t.Fatal(err)
@@ -543,9 +473,7 @@ func TestTelegramJournalRejectsLegacyUserEntryWithoutIdentity(t *testing.T) {
 func TestHermesCleanupPreservesModifiedArtifactThenReleasesOwnership(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	operatorContent := []byte("[Service]\nEnvironment=\"TELEGRAM_PROXY=http://operator.invalid:9999\"\n")
 	if err := os.WriteFile(h.systemPath, operatorContent, 0o644); err != nil {
 		t.Fatal(err)
@@ -588,31 +516,10 @@ func TestRestoreTelegramWithoutOwnershipDoesNotDeleteFiles(t *testing.T) {
 	}
 }
 
-func TestHermesApplyWithoutOwnershipRefusesExistingManagedPath(t *testing.T) {
-	h := newTelegramJournalTestHarness(t)
-	operatorContent := []byte("operator owns this path")
-	if err := os.WriteFile(h.systemPath, operatorContent, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	applied, err := h.app.applyTelegram(newStore(), []systemdTargetName{h.target()})
-	if err == nil || len(applied) != 0 {
-		t.Fatalf("unowned existing path must be rejected: applied=%v err=%v", applied, err)
-	}
-	got, readErr := os.ReadFile(h.systemPath)
-	if readErr != nil || string(got) != string(operatorContent) {
-		t.Fatalf("unowned path changed: got=%q err=%v", got, readErr)
-	}
-	if len(h.journal(t).Targets) != 0 {
-		t.Fatalf("refused path unexpectedly gained ownership: %+v", h.journal(t).Targets)
-	}
-}
-
 func TestHermesCleanupRetainsRestoringJournalAcrossReloadFailure(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	reloadAttempts := 0
 	restartAttempts := 0
 	systemctlRun = func(_ string, args ...string) error {
@@ -649,9 +556,7 @@ func TestHermesCleanupRetainsRestoringJournalAcrossReloadFailure(t *testing.T) {
 func TestHermesCleanupRetriesMissingArtifactAfterDirectoryFsyncFailure(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := h.target()
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	telegramRemoveSystemArtifact = removeSystemFileAndEmptyParentCAS
 	fsyncCalls := 0
 	telegramSystemDirFsync = func(fd int) error {
@@ -699,9 +604,7 @@ func TestHermesCleanupRetriesMissingArtifactAfterDirectoryFsyncFailure(t *testin
 func TestHermesUserIdentityDriftPreservesArtifactJournalAndService(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := systemdTargetName{UserMode: true, User: "root", Service: "hermes-user-drift.service"}
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	path, err := telegramManagedUserPath(h.app.cfg, target.User, h.identity.Home, target.Service)
 	if err != nil {
 		t.Fatal(err)
@@ -744,9 +647,7 @@ func TestHermesUserIdentityDriftPreservesArtifactJournalAndService(t *testing.T)
 func TestRestartTelegramTargetPassesCopiedJournalIdentity(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	target := systemdTargetName{UserMode: true, User: "root", Service: "hermes-user-identity.service"}
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, target)
 	key := canonicalTelegramTargetName(target)
 	entry := h.journal(t).Targets[key]
 	if entry == nil || entry.Identity == nil {
@@ -823,7 +724,7 @@ func TestLegacyUserTelegramRecordFailsClosedWithoutIdentityBinding(t *testing.T)
 		return nil
 	}
 
-	err := h.app.cleanupLegacyTelegramTargets(st, map[string]bool{}, map[string]bool{})
+	err := h.app.cleanupLegacyTelegramTargets(st)
 	if err == nil || !strings.Contains(err.Error(), "没有 uid/gid/home 身份绑定") {
 		t.Fatalf("legacy user record did not fail closed: %v", err)
 	}

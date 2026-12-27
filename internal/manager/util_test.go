@@ -64,20 +64,17 @@ func TestDefaultConfigValidates(t *testing.T) {
 	}
 }
 
-func TestDefaultConfigIncludesRootUserHermesTarget(t *testing.T) {
-	t.Setenv("PROXYSCENE_TG_SERVICES", "hermes-gateway user:root:hermes-gateway")
-	cfg := DefaultConfig()
-	wantSystem, wantUser := false, false
-	for _, svc := range cfg.TGTargetServices {
-		switch svc {
-		case "hermes-gateway":
-			wantSystem = true
-		case "user:root:hermes-gateway":
-			wantUser = true
+func TestDefaultConfigIgnoresRetiredTakeoverSettings(t *testing.T) {
+	for _, services := range []string{"", "hermes-gateway user:root:hermes-gateway", "x x", "bad//target"} {
+		t.Setenv("PROXYSCENE_TG_SERVICES", services)
+		t.Setenv("PROXYSCENE_MANAGE_OPENCLAW_CONFIG", "true")
+		cfg := DefaultConfig()
+		if cfg.ManageOpenClawConfig || len(cfg.TGTargetServices) > 0 {
+			t.Fatal("new install accepted legacy gateway settings")
 		}
-	}
-	if !wantSystem || !wantUser {
-		t.Fatalf("default TG targets = %v, want hermes-gateway and user:root:hermes-gateway", cfg.TGTargetServices)
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -85,9 +82,6 @@ func TestDefaultConfigAllowsExplicitEmptyOptionalRuntimeOverrides(t *testing.T) 
 	t.Setenv("PROXYSCENE_TG_SERVICES", "")
 	t.Setenv("PROXYSCENE_DEV_TARGET_USER", "")
 	cfg := DefaultConfig()
-	if len(cfg.TGTargetServices) != 0 || !cfg.runtimeOverrides.TGTargetServices {
-		t.Fatalf("explicit empty Telegram targets not preserved: %+v", cfg)
-	}
 	if cfg.DevTargetUser != "" || !cfg.runtimeOverrides.DevTargetUser {
 		t.Fatalf("explicit automatic dev user selection not preserved: %+v", cfg)
 	}

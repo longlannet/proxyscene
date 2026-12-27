@@ -9,6 +9,16 @@ import (
 	"testing"
 )
 
+func unitLooksLikeTelegramClient(content string) bool {
+	kind, err := classifyTelegramUnitContent(content)
+	return err == nil && kind != telegramUnitOther
+}
+
+func unitHasOpenClawGatewayMarker(content string) bool {
+	kind, err := classifyTelegramUnitContent(content)
+	return err == nil && kind == telegramUnitOpenClaw
+}
+
 func TestUnitLooksLikeTelegramClient(t *testing.T) {
 	// OpenClaw 网关：带厂商标记 + KIND=gateway —— 命中。
 	openclawGateway := "[Service]\n" +
@@ -45,38 +55,6 @@ func TestUnitLooksLikeTelegramClient(t *testing.T) {
 		"[Service]\nExecStart=/usr/bin/pg_dump hermes\n"
 	if unitLooksLikeTelegramClient(unrelated) {
 		t.Errorf("仅描述含 hermes 的无关单元不应命中")
-	}
-}
-
-func TestTelegramRelatedUnitRejectsGuardByFile(t *testing.T) {
-	dir := t.TempDir()
-	// 写一个文件名含 openclaw、但内容无 marker 的 guard 单元。
-	guardPath := filepath.Join(dir, "openclaw-xhigh-guard.service")
-	guard := "[Unit]\nDescription=OpenClaw xhigh guard\n[Service]\nType=oneshot\nExecStart=/usr/bin/node /x/guard.mjs\n"
-	if err := os.WriteFile(guardPath, []byte(guard), 0o644); err != nil {
-		t.Fatalf("write guard unit: %v", err)
-	}
-	related, err := telegramRelatedUnit(guardPath, "openclaw-xhigh-guard.service")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if related {
-		t.Errorf("guard 单元（文件名含 openclaw 但无 marker）不应被判为 Telegram 目标")
-	}
-
-	// 写一个真正的 openclaw 网关单元。
-	gwPath := filepath.Join(dir, "openclaw-gateway.service")
-	gw := "[Service]\nExecStart=/usr/bin/node /x/index.js gateway\n" +
-		"Environment=OPENCLAW_SERVICE_MARKER=openclaw\nEnvironment=OPENCLAW_SERVICE_KIND=gateway\n"
-	if err := os.WriteFile(gwPath, []byte(gw), 0o644); err != nil {
-		t.Fatalf("write gateway unit: %v", err)
-	}
-	related, err = telegramRelatedUnit(gwPath, "openclaw-gateway.service")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !related {
-		t.Errorf("openclaw 网关单元应被判为 Telegram 目标")
 	}
 }
 
@@ -230,7 +208,7 @@ func TestHermesGatewayArgvRejectsWrappers(t *testing.T) {
 	}
 }
 
-func TestDiscoverEffectiveUnitHonorsHigherPriorityDropInReset(t *testing.T) {
+func TestRecordedUnitHonorsHigherPriorityDropInReset(t *testing.T) {
 	high := t.TempDir()
 	low := t.TempDir()
 	service := "renamed-openclaw.service"
@@ -245,16 +223,12 @@ func TestDiscoverEffectiveUnitHonorsHigherPriorityDropInReset(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dropInDir, "90-reset.conf"), []byte("[Service]\nEnvironment=\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("higher-priority drop-in reset must suppress discovery: %v", got)
+	if got := readTestEffectiveUnit(t, []unitSearchRoot{{Path: high}, {Path: low}}, service); unitLooksLikeTelegramClient(got) {
+		t.Fatalf("higher-priority drop-in reset must prevent matching a previously managed unit: %v", got)
 	}
 }
 
-func TestDiscoverEffectiveUnitHonorsHigherPriorityMask(t *testing.T) {
+func TestRecordedUnitHonorsHigherPriorityMask(t *testing.T) {
 	high := t.TempDir()
 	low := t.TempDir()
 	service := "masked-openclaw.service"
@@ -265,16 +239,12 @@ func TestDiscoverEffectiveUnitHonorsHigherPriorityMask(t *testing.T) {
 	if err := os.Symlink("/dev/null", filepath.Join(high, service)); err != nil {
 		t.Fatal(err)
 	}
-	got, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 0 {
+	if got := resolveTelegramUnitInRoots(service, []string{high, low}); got.State != telegramUnitMasked {
 		t.Fatalf("higher-priority mask must suppress vendor unit: %v", got)
 	}
 }
 
-func TestDiscoverEffectiveUnitHonorsExecStartDropInReset(t *testing.T) {
+func TestRecordedUnitHonorsExecStartDropInReset(t *testing.T) {
 	high := t.TempDir()
 	low := t.TempDir()
 	service := "hermes-gateway-profile.service"
@@ -289,56 +259,8 @@ func TestDiscoverEffectiveUnitHonorsExecStartDropInReset(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dropInDir, "90-command.conf"), []byte("[Service]\nExecStart=\nExecStart=/usr/bin/true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("effective non-Hermes ExecStart must suppress discovery: %v", got)
-	}
-}
-
-func TestDiscoverEffectiveUnitDeduplicatesAliasesByCanonicalIdentity(t *testing.T) {
-	root := t.TempDir()
-	canonical := "z-openclaw.service"
-	base := "[Service]\nEnvironment=OPENCLAW_SERVICE_MARKER=openclaw OPENCLAW_SERVICE_KIND=gateway\n"
-	writeTestUnitFile(t, filepath.Join(root, canonical), base)
-	for _, alias := range []string{"a-openclaw.service", "m-openclaw.service"} {
-		if err := os.Symlink(canonical, filepath.Join(root, alias)); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	got, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: root, Manage: true}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0] != canonical {
-		t.Fatalf("canonical unit and aliases must be discovered once as %s: %v", canonical, got)
-	}
-}
-
-func TestDiscoverEffectiveUnitKeepsDistinctTemplateInstances(t *testing.T) {
-	base := t.TempDir()
-	root := filepath.Join(base, "units")
-	fragment := filepath.Join(base, "fragments", "openclaw-worker@.service")
-	content := "[Service]\nEnvironment=OPENCLAW_SERVICE_MARKER=openclaw OPENCLAW_SERVICE_KIND=gateway\n"
-	writeTestUnitFile(t, fragment, content)
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, service := range []string{"openclaw-alias@blue.service", "openclaw-alias@red.service"} {
-		if err := os.Symlink(fragment, filepath.Join(root, service)); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	got, err := discoverEffectiveTelegramUnits([]unitSearchRoot{{Path: root, Manage: true}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 || got[0] != "openclaw-alias@blue.service" || got[1] != "openclaw-alias@red.service" {
-		t.Fatalf("distinct template instances sharing one fragment must remain separate: %v", got)
+	if got := readTestEffectiveUnit(t, []unitSearchRoot{{Path: high}, {Path: low}}, service); unitLooksLikeTelegramClient(got) {
+		t.Fatalf("effective non-Hermes ExecStart must prevent matching a previously managed unit: %v", got)
 	}
 }
 
@@ -376,7 +298,7 @@ func readTestEffectiveUnit(t *testing.T, roots []unitSearchRoot, service string)
 
 func TestEffectiveUnitAliasLoadsCanonicalAndAllAliasDropIns(t *testing.T) {
 	root := t.TempDir()
-	roots := []unitSearchRoot{{Path: root, Manage: true}}
+	roots := []unitSearchRoot{{Path: root}}
 	canonical := "openclaw-canonical.service"
 	firstAlias := "openclaw-first-alias.service"
 	secondAlias := "openclaw-second-alias.service"
@@ -406,7 +328,7 @@ func TestEffectiveUnitAliasLoadsCanonicalAndAllAliasDropIns(t *testing.T) {
 func TestEffectiveCanonicalDropInIdentityBeatsHigherRootAlias(t *testing.T) {
 	high := t.TempDir()
 	low := t.TempDir()
-	roots := []unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}
+	roots := []unitSearchRoot{{Path: high}, {Path: low}}
 	canonical := "openclaw-canonical-order.service"
 	alias := "openclaw-alias-order.service"
 	base := "[Service]\nEnvironment=OPENCLAW_SERVICE_MARKER=openclaw OPENCLAW_SERVICE_KIND=gateway\n"
@@ -428,7 +350,7 @@ func TestEffectiveCanonicalDropInIdentityBeatsHigherRootAlias(t *testing.T) {
 func TestEffectiveAliasResolvesCanonicalByUnitSearchPrecedence(t *testing.T) {
 	high := t.TempDir()
 	low := t.TempDir()
-	roots := []unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}
+	roots := []unitSearchRoot{{Path: high}, {Path: low}}
 	canonical := "openclaw-priority.service"
 	alias := "openclaw-priority-alias.service"
 	writeTestUnitFile(t, filepath.Join(high, canonical), "[Service]\nExecStart=/usr/bin/true\n")
@@ -445,13 +367,6 @@ func TestEffectiveAliasResolvesCanonicalByUnitSearchPrecedence(t *testing.T) {
 	if unitHasOpenClawGatewayMarker(readTestEffectiveUnit(t, roots, alias)) {
 		t.Fatal("alias followed its literal low-priority target instead of the effective canonical unit")
 	}
-	discovered, err := discoverEffectiveTelegramUnits(roots, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(discovered) != 0 {
-		t.Fatalf("discovery used the low-priority alias target: %v", discovered)
-	}
 }
 
 func TestEffectiveSameNameVendorSymlinkResolvesFragment(t *testing.T) {
@@ -466,7 +381,7 @@ func TestEffectiveSameNameVendorSymlinkResolvesFragment(t *testing.T) {
 	if !ok || filepath.Clean(path) != filepath.Join(low, service) {
 		t.Fatalf("same-name vendor symlink resolved to %q, ok=%v", path, ok)
 	}
-	content := readTestEffectiveUnit(t, []unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}, service)
+	content := readTestEffectiveUnit(t, []unitSearchRoot{{Path: high}, {Path: low}}, service)
 	if !unitHasOpenClawGatewayMarker(content) {
 		t.Fatal("same-name vendor symlink lost its fragment content")
 	}
@@ -474,7 +389,7 @@ func TestEffectiveSameNameVendorSymlinkResolvesFragment(t *testing.T) {
 
 func TestEffectiveTemplateInstanceAndTemplateAliasDropIns(t *testing.T) {
 	root := t.TempDir()
-	roots := []unitSearchRoot{{Path: root, Manage: true}}
+	roots := []unitSearchRoot{{Path: root}}
 	canonicalTemplate := "openclaw-worker@.service"
 	aliasTemplate := "openclaw-runner@.service"
 	writeTestUnitFile(t, filepath.Join(root, canonicalTemplate), "[Service]\nExecStart=/usr/bin/node worker.js\n")
@@ -504,7 +419,7 @@ func TestEffectiveTemplateInstanceSameNamePrecedence(t *testing.T) {
 	t.Run("root priority within canonical hierarchy", func(t *testing.T) {
 		high := t.TempDir()
 		low := t.TempDir()
-		roots := []unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}
+		roots := []unitSearchRoot{{Path: high}, {Path: low}}
 		template := "openclaw-worker@.service"
 		instance := "openclaw-worker@blue.service"
 		writeTestUnitFile(t, filepath.Join(low, template), "[Service]\nExecStart=/usr/bin/true\n")
@@ -517,7 +432,7 @@ func TestEffectiveTemplateInstanceSameNamePrecedence(t *testing.T) {
 
 	t.Run("instance specificity within one root", func(t *testing.T) {
 		root := t.TempDir()
-		roots := []unitSearchRoot{{Path: root, Manage: true}}
+		roots := []unitSearchRoot{{Path: root}}
 		template := "openclaw-worker@.service"
 		instance := "openclaw-worker@blue.service"
 		writeTestUnitFile(t, filepath.Join(root, template), "[Service]\nExecStart=/usr/bin/true\n")
@@ -532,7 +447,7 @@ func TestEffectiveTemplateInstanceSameNamePrecedence(t *testing.T) {
 func TestEffectiveDashPrefixAndTypeWideDropIns(t *testing.T) {
 	t.Run("different basenames follow global lexical order", func(t *testing.T) {
 		root := t.TempDir()
-		roots := []unitSearchRoot{{Path: root, Manage: true}}
+		roots := []unitSearchRoot{{Path: root}}
 		service := "hermes-gateway-profile.service"
 		writeTestUnitFile(t, filepath.Join(root, service), "[Service]\nExecStart=/usr/bin/true\n")
 		writeTestUnitDropIn(t, root, "service", "10-identity.conf", "[Service]\nEnvironment=OPENCLAW_SERVICE_MARKER=openclaw OPENCLAW_SERVICE_KIND=gateway\n")
@@ -552,7 +467,7 @@ func TestEffectiveDashPrefixAndTypeWideDropIns(t *testing.T) {
 	t.Run("name specificity beats type-wide root priority", func(t *testing.T) {
 		high := t.TempDir()
 		low := t.TempDir()
-		roots := []unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}
+		roots := []unitSearchRoot{{Path: high}, {Path: low}}
 		service := "openclaw-specific.service"
 		writeTestUnitFile(t, filepath.Join(low, service), "[Service]\nExecStart=/usr/bin/true\n")
 		writeTestUnitDropIn(t, high, "service", "50-identity.conf", "[Service]\nEnvironment=\n")
@@ -565,7 +480,7 @@ func TestEffectiveDashPrefixAndTypeWideDropIns(t *testing.T) {
 	t.Run("root priority beats dash specificity", func(t *testing.T) {
 		high := t.TempDir()
 		low := t.TempDir()
-		roots := []unitSearchRoot{{Path: high, Manage: true}, {Path: low, Manage: true}}
+		roots := []unitSearchRoot{{Path: high}, {Path: low}}
 		service := "openclaw-gateway-profile.service"
 		writeTestUnitFile(t, filepath.Join(low, service), "[Service]\nExecStart=/usr/bin/true\n")
 		writeTestUnitDropIn(t, high, "openclaw-.service", "50-identity.conf", "[Service]\nEnvironment=\n")
@@ -581,31 +496,8 @@ func TestTelegramUnitFIFOIsRejectedWithoutBlocking(t *testing.T) {
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := telegramRelatedUnit(path, "gateway.service"); err == nil || !strings.Contains(err.Error(), "普通文件") {
+	if _, err := readTelegramUnitContent(path); err == nil || !strings.Contains(err.Error(), "普通文件") {
 		t.Fatalf("FIFO should be rejected as a non-regular unit: %v", err)
-	}
-}
-
-func TestDiscoverUserTelegramTargetsSkipsUnusableSystemHomes(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	symlinkHome := filepath.Join(root, "symlink-home")
-	if err := os.Symlink(root, symlinkHome); err != nil {
-		t.Fatal(err)
-	}
-
-	accounts := []localUserAccount{
-		{Name: "root-home", Home: "/", UID: "1"},
-		{Name: "missing-home", Home: filepath.Join(root, "missing"), UID: "2"},
-		{Name: "symlink-home", Home: symlinkHome, UID: "3"},
-	}
-	got, err := discoverUserTelegramTargetNamesFor(accounts)
-	if err != nil {
-		t.Fatalf("不可管理的系统账户家目录应被跳过，不能阻断自动发现：%v", err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("不可管理的系统账户不应产生 Telegram 目标：%v", got)
 	}
 }
 
