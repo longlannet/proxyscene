@@ -13,6 +13,7 @@ readonly V0110_BUNDLE_SHA256="2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab9464
 readonly V0123_BUNDLE_SHA256="6df2a7ba4a058a77472dd89ac822b92f9f780499927b97136baf45c8bff188bc"
 readonly V0130_BUNDLE_SHA256="424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2"
 readonly V0140_BUNDLE_SHA256="67f3ddcec8786ff5adea0817cf80a982b5822ce878959a1133ac1c14fb0c8007"
+readonly V0150_BUNDLE_SHA256="5bfc3c9b5b2a8c35f2633f9f7b9da89cd213329d23d556206d1f4f1a692e2e8a"
 readonly HERMES_USER=proxyscene-hermes-test
 readonly HERMES_HOME_DIR=/home/proxyscene-hermes-test/.hermes-layout
 readonly HERMES_PROJECT=/usr/local/lib/hermes-agent
@@ -40,6 +41,7 @@ upgrade_baseline_identity() {
     "$V0123_BUNDLE_SHA256") printf '%s\n' 'v0.12.3 1.27.1' ;;
     "$V0130_BUNDLE_SHA256") printf '%s\n' 'v0.13.0 1.27.5' ;;
     "$V0140_BUNDLE_SHA256") printf '%s\n' 'v0.14.0 1.27.5' ;;
+    "$V0150_BUNDLE_SHA256") printf '%s\n' 'v0.15.0 1.27.5' ;;
     *) fail "unsupported upgrade baseline bundle SHA256: $1" ;;
   esac
 }
@@ -777,6 +779,55 @@ runtime_transaction_canary() {
   printf 'CORE_UNLOADED_OVERRIDE_REFUSAL_VERIFIED real_systemd=1\n'
 }
 
+node_dns_canary() {
+  local test_root="$1" state="$2" cfg=/opt/proxyscene/config.json
+  local manager=/usr/local/bin/proxyscene before domain_id
+  log "v0.15.0 retains system DNS until explicit opt-in and restores both routes"
+  domain_id="$(jq -er '.scene_nodes.telegram' "$state")"
+  before="$(sha256_file "$state")"
+  "$manager" dns status > "$test_root/dns-status.log"
+  assert_contains "$test_root/dns-status.log" '节点独立解析已关闭' "system DNS by default"
+  assert_json "$state" '(.runtime_config.node_dns // false) == false' "DNS opt-in default"
+  cmp -- "$test_root/dns-default.json" "$cfg" || fail "upgrade changed the default DNS path"
+  printf '6\n5\n1\nn\n0\n0\n' | "$manager" > "$test_root/dns-cancel.log"
+  assert_contains "$test_root/dns-cancel.log" '节点独立解析' "DNS menu available"
+  assert_eq "$before" "$(sha256_file "$state")" "cancelled DNS edit preserves state"
+  jq -S 'del(.generation, .runtime_config.node_dns)' "$state" > "$test_root/dns-settings.json"
+
+  env PROXYSCENE_GLOBAL_HTTP_PORT=17999 "$manager" dns on
+  assert_json "$state" '.runtime_config.node_dns == true' "DNS enabled via CLI"
+  assert_json "$cfg" '
+    .dns.servers == ["tcp+local://8.8.8.8:53", "tcp+local://1.1.1.1:53"] and
+    any(.outbounds[]; .tag == "proxy-telegram" and .settings.address == "dns-canary.example.com" and
+      .streamSettings.tlsSettings.serverName == "example.com" and .streamSettings.sockopt.domainStrategy == "ForceIP") and
+    any(.outbounds[]; .tag == "proxy-global" and .settings.address == "198.51.100.10" and
+      .streamSettings.sockopt.domainStrategy == null)' "independent resolver only for domain nodes"
+  assert_core_loaded_receipt
+  cp -- "$cfg" "$test_root/dns-enabled.json"
+  restore_telegram_core
+  "$manager" dns status > "$test_root/dns-status.log"
+  assert_contains "$test_root/dns-status.log" '节点独立解析已开启' "DNS persisted across restore"
+  cmp -- "$test_root/dns-enabled.json" "$cfg" || fail "restore changed independent DNS"
+  assert_core_loaded_receipt
+  sha256sum -c "$test_root/dns-system.sha256"
+
+  printf '6\n5\n2\ny\n0\n0\n' | "$manager" > "$test_root/dns-off.log"
+  cmp -- "$test_root/dns-default.json" "$cfg" || fail "menu did not restore default DNS"
+  printf '6\n5\n1\ny\n0\n0\n' | "$manager" > "$test_root/dns-on.log"
+  cmp -- "$test_root/dns-enabled.json" "$cfg" || fail "menu did not enable independent DNS"
+  "$manager" dns off
+  cmp -- "$test_root/dns-default.json" "$cfg" || fail "CLI did not restore default DNS"
+  assert_core_loaded_receipt
+  assert_json "$state" '(.runtime_config.node_dns // false) == false' "DNS disabled via CLI"
+  jq -S 'del(.generation, .runtime_config.node_dns)' "$state" | cmp - "$test_root/dns-settings.json"
+  sha256sum -c "$test_root/dns-system.sha256"
+  "$manager" tg stop
+  "$manager" node follow telegram
+  "$manager" node remove "$domain_id"
+  assert_json "$state" '(.nodes | length == 1) and (.scene_nodes | length == 0)' "original IP node retained"
+  printf 'NODE_DNS_VERIFIED baseline=v0.15.0 default_off=1 cli=1 menu=1 restored=1 system_dns_unchanged=1\n'
+}
+
 failover_canary() {
   local state="$1" before invocation i
   log "check the optional timer and preserve an unavailable default without alternatives"
@@ -900,7 +951,7 @@ subscription_replacement_canary() {
   invocation="$(systemctl show --property=InvocationID --value proxyscene.service)"
   printf '%s\n' "$first_url" "$second_url" > "$test_root/subscription-fixture/nodes.txt"
   env PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1 PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 \
-    PROXYSCENE_HOST=127.0.0.2 PROXYSCENE_GLOBAL_HTTP_PORT=17999 \
+    PROXYSCENE_TEST_URL=https://example.com/ PROXYSCENE_HOST=127.0.0.2 PROXYSCENE_GLOBAL_HTTP_PORT=17999 \
     PROXYSCENE_GLOBAL_SOCKS_PORT=17998 PROXYSCENE_SERVICE_USER=unexpected-subscription-user \
     /usr/local/bin/proxyscene subscription update --all
   jq -e --arg first "$first_url" --arg second "$second_url" --arg source "$source_id" \
@@ -959,7 +1010,7 @@ subscription_replacement_canary() {
   # later lifecycle canaries retain their existing network and scene fixture.
   printf '%s\n' "$original_url" > "$test_root/subscription-fixture/nodes.txt"
   env PROXYSCENE_ALLOW_HTTP_SUBSCRIPTION=1 PROXYSCENE_ALLOW_PRIVATE_SUBSCRIPTION=1 \
-    /usr/local/bin/proxyscene subscription update --all
+    PROXYSCENE_TEST_URL=https://example.com/ /usr/local/bin/proxyscene subscription update --all
   jq -e --arg raw "$original_url" \
     '.nodes[0].id as $id | (.nodes | length == 1) and .nodes[0].raw_url == $raw and
      .default_node_id == $id and .scene_nodes == {global: $id, dev: $id, telegram: $id}' "$state" >/dev/null \
@@ -1048,7 +1099,8 @@ telegram_listener_canary() {
   /usr/local/bin/proxyscene tg on
   assert_telegram_route "$test_root" "$state" 198.51.100.10
   second_id="$(jq -er '.nodes[] | select(.raw_url | contains("@198.51.100.13:443")) | .id' "$state")"
-  /usr/local/bin/proxyscene node use "$second_id" telegram
+  env PROXYSCENE_TEST_URL=http://127.0.0.1:17896/direct.txt \
+    /usr/local/bin/proxyscene node use "$second_id" telegram
   assert_telegram_route "$test_root" "$state" 198.51.100.13
   restore_telegram_core
   assert_telegram_route "$test_root" "$state" 198.51.100.13
@@ -1069,7 +1121,8 @@ telegram_listener_canary() {
     'any(.outbounds[]; .tag == "proxy-global" and .settings.address == "198.51.100.10") and
      any(.outbounds[]; .tag == "proxy-dev" and .settings.address == "198.51.100.10")' \
     "Telegram node switch did not move global or development traffic"
-  /usr/local/bin/proxyscene node follow telegram
+  env PROXYSCENE_TEST_URL=http://127.0.0.1:17896/direct.txt \
+    /usr/local/bin/proxyscene node follow telegram
   assert_telegram_route "$test_root" "$state" 198.51.100.10
   assert_json "$state" '.scene_nodes.telegram == null' "restored Telegram following the default"
   printf 'TELEGRAM_LISTENER_VERIFIED real_systemd=1 node_switched=1 boot_restored=1 clients_unchanged=1\n'
@@ -1202,7 +1255,7 @@ inside_container() {
   local baseline_identity baseline_version baseline_go_version
   local upgrade_pid upgrade_invocation upgrade_executable legacy_snapshot path snapshot_name
   local failure_output global_profile_original global_profile_concurrent global_apt_original
-  local subscription_url journal_path
+  local subscription_url journal_path expected_nodes=1
   local -a fault_env
 
   [[ "${PROXYSCENE_CONTAINER_TEST:-0}" == "1" ]] \
@@ -1422,7 +1475,7 @@ FAULT_SYSTEMCTL
     cd "$old_dir"
     case "$baseline_version" in
       v0.7.1) ./install.sh --offline "$node_url" ;;
-      v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0)
+      v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0|v0.15.0)
         ./install.sh --offline
         printf '%s\n' "$node_url" | /usr/local/bin/proxyscene node add --stdin
         ;;
@@ -1449,14 +1502,14 @@ FAULT_SYSTEMCTL
       assert_json "$old_state" '.runtime_config == null' "v0.7.1 has no persisted runtime configuration"
       upgraded_global_port="$custom_port"
       ;;
-    v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0)
+    v0.8.0|v0.9.2|v0.11.0|v0.12.3|v0.13.0|v0.14.0|v0.15.0)
       assert_json "$old_state" ".runtime_config.global_http_port == $custom_port" \
         "$baseline_version custom global port persisted before upgrade"
       upgraded_global_port="$custom_port"
       ;;
   esac
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 ]]; then
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 || "$baseline_version" == v0.15.0 ]]; then
     log "save a subscription through the official $baseline_version manager before upgrade"
     install -d -m 0700 "$test_root/subscription-fixture"
     printf '%s\n' "$node_url" > "$test_root/subscription-fixture/nodes.txt"
@@ -1472,6 +1525,16 @@ FAULT_SYSTEMCTL
       /usr/local/bin/proxyscene node use "$(jq -er .default_node_id "$old_state")" all
       assert_json "$old_state" '(.scene_nodes | length == 3)' "legacy all pinned all three scenes"
       /usr/local/bin/proxyscene tg on
+    fi
+    if [[ "$baseline_version" == v0.15.0 ]]; then
+      # Start the old core with one domain and one IP address. No request
+      # is sent through the domain route in this configuration-only test.
+      printf '%s\n' "${node_url/198.51.100.10/dns-canary.example.com}" | /usr/local/bin/proxyscene node add --stdin
+      expected_nodes=2
+      /usr/local/bin/proxyscene node use "$(jq -er '.nodes[1].id' "$old_state")" telegram
+      /usr/local/bin/proxyscene tg on
+      cp -- /opt/proxyscene/config.json "$test_root/dns-default.json"
+      sha256sum /etc/resolv.conf /etc/hosts > "$test_root/dns-system.sha256"
     fi
     if [[ "$baseline_version" == v0.13.0 ]]; then
       install_telegram_clients
@@ -1579,7 +1642,7 @@ FAULT_SYSTEMCTL
   assert_json /etc/proxyscene-host-ownership.json \
     '.core_dir == "/opt/proxyscene" and .install_bin == "/usr/local/bin/proxyscene" and .systemd_service == "proxyscene.service" and .restore_service == "proxyscene-restore.service"' \
     "host ownership locator binding"
-  assert_json "$old_state" '.nodes | length == 1' "upgraded node count"
+  assert_json "$old_state" ".nodes | length == $expected_nodes" "upgraded node count"
   assert_eq "$node_url" "$(jq -r '.nodes[0].raw_url' "$old_state")" \
     "upgraded node URL"
   assert_json "$old_state" '.scene_enabled.global == true' "upgraded global scene"
@@ -1602,7 +1665,7 @@ FAULT_SYSTEMCTL
     ".inbounds[] | select(.tag == \"global-http\" and .port == $upgraded_global_port)" \
     "upgraded global inbound"
 
-  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 ]]; then
+  if [[ "$baseline_version" == v0.11.0 || "$baseline_version" == v0.12.3 || "$baseline_version" == v0.13.0 || "$baseline_version" == v0.14.0 || "$baseline_version" == v0.15.0 ]]; then
     jq -S '{nodes, subscriptions, default_node_id, scene_nodes, scene_enabled, runtime_config}' \
       "$old_state" > "$test_root/subscription-after-upgrade.json"
     cmp -- "$test_root/subscription-before-upgrade.json" "$test_root/subscription-after-upgrade.json" \
@@ -1618,6 +1681,9 @@ FAULT_SYSTEMCTL
       assert_json "$old_state" '(.scene_nodes | length == 0)' "restored all scene defaults"
       /usr/local/bin/proxyscene tg stop
       failover_canary "$old_state"
+    fi
+    if [[ "$baseline_version" == v0.15.0 ]]; then
+      node_dns_canary "$test_root" "$old_state"
     fi
     subscription_and_probe_canary "$test_root" "$old_state"
     systemctl stop -- proxyscene-subscription-fixture.service

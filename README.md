@@ -105,7 +105,7 @@ proxyscene/
 
 ## 快速开始
 
-> **v0.15.0 升级提示**　旧版的节点绑定会原样保留。若希望所有场景一起切换，先用 `sudo proxyscene node list` 核对，再用 `sudo proxyscene node follow all`。
+> **v0.16.0 升级提示**　节点独立解析默认关闭。若系统 DNS 依赖本机代理，参见[节点独立解析](#节点独立解析)。旧版的节点绑定会原样保留。若希望所有场景一起切换，先用 `sudo proxyscene node list` 核对，再用 `sudo proxyscene node follow all`。
 
 > **从旧版升级的用户请注意**，v0.14.0 起 `tg off` 会开启或保留端口并直连，`tg stop` 才停止监听。如果旧版曾接管 Hermes 或 OpenClaw，请先阅读[旧版迁移](#旧版迁移)。
 
@@ -515,7 +515,7 @@ sudo proxyscene node test all
 
 节点测试为每个节点启动独立的临时 Xray 实例，通过该节点实际请求 HTTPS，检查认证、TLS 和转发是否成功。延迟只计算代理请求阶段，包含握手及目标响应时间，不包含临时核心启动时间；不测带宽。「按代理请求延迟选用」会先测试，再展示候选节点和影响范围，确认后才切换。测试过程不切换正在使用的节点或重启主服务。
 
-默认同时测试 3 个节点。小服务器可用 `sudo PROXYSCENE_PROBE_CONCURRENCY=1 proxyscene node test` 降低内存占用，允许值为 1、2 或 3。每批总预算为 2 分钟，单个临时核心启动最多 5 秒，代理请求最多 10 秒。每个目标均校验证书并要求完整响应不超过 64 KiB。默认要求 HTTP 2xx。仅 Telegram 内置目标还接受指向 `https://core.telegram.org/bots` 的 302，所有请求都不跟随重定向。显式设置 `PROXYSCENE_TEST_URL` 会覆盖本次手动测速的所有目标，要求单个 HTTPS 地址返回 2xx。取消操作或耗尽总预算后不保存本次结果、不切换节点；正常结束、超时或收到中断/终止信号后会回收临时进程与配置。
+默认同时测试 3 个节点。小服务器可用 `sudo PROXYSCENE_PROBE_CONCURRENCY=1 proxyscene node test` 降低内存占用，允许值为 1、2 或 3。每批总预算为 2 分钟，单个临时核心启动最多 5 秒，代理请求最多 10 秒。每个目标均校验证书并要求完整响应不超过 64 KiB。内置 Google 目标要求 HTTP 204，其他目标默认要求 HTTP 2xx。仅 Telegram 内置目标还接受指向 `https://core.telegram.org/bots` 的 302，所有请求都不跟随重定向。显式设置 `PROXYSCENE_TEST_URL` 会覆盖本次手动测速的所有目标，要求单个 HTTPS 地址返回 2xx。取消操作或耗尽总预算后不保存本次结果、不切换节点；正常结束、超时或收到中断/终止信号后会回收临时进程与配置。
 
 查看节点列表：
 
@@ -638,11 +638,35 @@ sudo proxyscene subscription update 1
 
 订阅更新需手动触发，不定时运行，也不自动测速；仅在原选中节点被撤回时自动迁移选择。写入节点来源信息后，旧版程序无法读取新状态；需要降级时，应使用升级前的整套备份，并按原有运行时恢复要求操作。
 
+### 节点独立解析
+
+当系统 DNS 依赖全局 SOCKS 或 HTTP 入口时，连接域名节点又需要先通过系统 DNS 解析地址。两者互相等待会导致整机解析超时。可用主菜单 **6 → 5** 管理节点独立解析。新安装和从旧版本升级时默认关闭。
+
+```bash
+sudo proxyscene dns status
+sudo proxyscene dns on
+sudo proxyscene test
+sudo proxyscene dns off
+```
+
+- `dns status` 与详细状态只读检查常用的 dnscrypt-proxy 配置和域名转发规则。提示表示可能存在循环。使用其他解析器、符号链接或自定义路径时，未提示也可能存在循环。
+- `dns on` 让 Xray 在连接节点、临时测速及故障切换时直接通过 TCP/53 向 Google（`8.8.8.8`）和 Cloudflare（`1.1.1.1`）查询节点地址。保留节点原域名、TLS 服务名和 HTTP Host。查询失败时不回退到可能形成循环的系统 DNS。无需为新订阅节点逐个添加系统转发规则。
+- 直连解析使用明文，网络和解析服务商可以看到节点域名。IP 地址无需查询。单标签和常见本地后缀（如 `.local`、`.lan`、`.internal`）沿用系统解析。自建分区 DNS、私有域名、依赖 hosts 或禁止直连公共 DNS 的网络应保持关闭。
+- `dns off` 恢复节点使用系统解析。开关持久化，变更时可能短暂重启 Xray。程序不写系统 DNS、hosts 或路由器设置，不更改订阅下载和普通应用的解析路径。若系统 DNS 经代理出网，代理停用或节点不可达仍会影响普通网站的解析。
+
 ### 测试代理
 
 ```bash
 sudo proxyscene test
 ```
+
+主菜单 **6 → 2** 与此命令使用相同检查。程序在检测前后核对已保存的选路、Xray 加载记录和运行进程。显示的是已配置的节点编号和端口，无法据此推断公网出口 IP。手动重启核心后若加载记录不匹配，核对配置并用 `sudo proxyscene install --skip-node` 重新协调。
+
+默认先检查系统 DNS，再经当前全局 HTTP 入口并行请求 Google、GitHub、npm、Telegram API。DNS 和 HTTP 检测各有 5 秒和 10 秒的时限。系统 DNS 异常时仍继续测试代理。只有已执行的检查全部成功且状态未变化，命令才报告通过。此操作不改节点、不保存测速结果，也不证明机器人已经登录。批量比较节点请用 **4 → 4** 或 `sudo proxyscene node test all`。
+
+手动切换、自动择优、恢复跟随、删除或订阅更新引发的替换，以及故障切换后，只检测**实际换线且已启用**的 HTTP 入口。全局检测以上四个目标，开发检测 GitHub 和 npm，Telegram 检测 Bot API。网络请求在提交并释放锁后执行，失败会提示，保留已提交的选择和切换命令的成功状态。需要脚本按检测结果判断时，单独运行 `sudo proxyscene test`。
+
+显式设置 `PROXYSCENE_TEST_URL` 时，手动实测只访问指定目标，跳过额外的系统解析。自定义地址需返回 2xx，禁止用户信息和片段，明文 HTTP 还禁止查询参数。请勿在路径中放置凭据，HTTP 地址可能进入代理日志。故障切换始终使用内置目标。
 
 ### 查看版本
 
@@ -1026,7 +1050,7 @@ gh workflow run Release --ref main -f version="${VERSION:?请先设置待发布�
 ### 发布与验收
 
 1. **构建前**固定当前 `main` 提交，检查 GitHub Latest 与镜像 `latest.json` 的版本身份一致，并按主、次、补丁版本号依次比较，要求候选版本严格递增。读取失败或两端不一致会阻止新发布。
-2. **构建和演练**覆盖模块、格式、普通测试、竞态、静态分析、漏洞扫描及安装脚本。工作流将 amd64、arm64、386、armv7 各构建两次，逐字节比较两套产物并校验。隔离的 Debian systemd 演练覆盖首次安装、从 v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0、v0.14.0 升级、事务故障恢复，以及 v0.7.1 缺少历史运行配置时的安全拒绝。Actions 的 `release-set` 和 `release-notes` 保留 7 天。
+2. **构建和演练**覆盖模块、格式、普通测试、竞态、静态分析、漏洞扫描及安装脚本。工作流将 amd64、arm64、386、armv7 各构建两次，逐字节比较两套产物并校验。隔离的 Debian systemd 演练覆盖首次安装、从 v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0、v0.14.0、v0.15.0 升级、事务故障恢复，以及 v0.7.1 缺少历史运行配置时的安全拒绝。Actions 的 `release-set` 和 `release-notes` 保留 7 天。
 3. **公开前**先在 `release-mirror` 环境中核对 SSH 主机密钥并验证专用部署身份能通过认证，此时不写入镜像。随后再次检查两端 Latest 的身份和候选版本顺序。仅 `publish` 有 `contents: write` 权限，它复核 `main` 未移动、目标 tag 和 Release 不存在，再创建草稿、上传资产和说明，最后公开并设为 Latest。
 4. **公开后**由只读 `verify` 检查稳定版、不可变状态、Latest、tag 指向的提交和公开说明。工作流比对全部 11 项资产的 GitHub SHA256 摘要，逐个下载与本次构建结果逐字节比较，并校验 `checksums.txt`。
 5. **镜像同步**仅在 `verify` 成功后启动。接收端独立从 GitHub 拉取并校验，发布固定版本目录及元数据。工作流匿名下载并验收全部 11 项资产和元数据后，接收端才原子更新 `latest.json`，随后工作流再次验收。可用 `proxyscene update --check` 复核用户默认看到的版本。
@@ -1114,9 +1138,9 @@ python3 -I -B -m unittest discover -s scripts -p 'release_preflight_test.py' -v
 
 `scripts/verify-release-artifacts.sh` 读取 `DIST`、`VERSION`、`COMMIT` 和 `SOURCE_DATE_EPOCH`，可校验指定架构或默认四架构的完整 Release 产物。每个架构的 Xray 还会按固定 ELF SHA256、实际 Go 版本、精确源码提交/module sum 和完整依赖清单进行绑定，再扫描全部实际导入包；受影响的导入包会阻断构建，不设置漏洞忽略名单。移除符号后的配套核心二进制扫描报告作为保守模块告警清单保留，不能将未导入包直接视为已证明可达。每个 Release 还包含架构无关的 `xray_source_v26.11.9.tar.gz`：它保存构建脚本、固定的 Go 模块文件，以及 Xray 本身和 45 个链接依赖的源码归档、go.mod、代理元数据、模块校验值和独立 SHA256。校验器会将依赖清单与实际 Xray ELF 逐项比较。
 
-`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0 或 v0.14.0 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
+`scripts/systemd-integration-test.sh` 会启动 systemd PID 1 的一次性 Debian 容器并执行真实安装/升级/卸载，只能显式设置 `PROXYSCENE_CONTAINER_TEST=1` 后传入当前 amd64 bundle 和已固定 SHA256 的 v0.7.1、v0.8.0、v0.9.2、v0.11.0、v0.12.3、v0.13.0、v0.14.0 或 v0.15.0 amd64 bundle；普通 CI 只检查它的语法和 ShellCheck，不在 runner 或宿主机执行安装，正式 Release 的只读 build job 则把它作为发布前强制门禁。测试按精确容器名和本轮唯一 label 清理容器；固定 Debian 镜像引用只有在运行前不存在、可证明是本轮新拉取时才尝试删除。
 
-CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0、v0.12.3、v0.13.0 和 v0.14.0 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。v0.13.0 演练还覆盖旧版 Hermes 和 OpenClaw 接管的保留、显式恢复及中断后的事务补偿。v0.14.0 演练覆盖旧绑定、固定端口、环回绕过与故障切换计时器。
+CI 和正式发布使用 bundle 中的固定 Xray 运行完整 manager race 测试，另以 root 验证节点检测降权及开发配置元数据保留。v0.11.0、v0.12.3、v0.13.0 和 v0.14.0 升级演练保留已保存订阅和开启中的全局代理，检查等价订阅刷新与节点测试不改变主服务进程、配置或无关服务；另验证已选中的订阅节点被撤回后完整替换、场景绑定迁移、真实核心重启和重复更新不重启。v0.13.0 演练还覆盖旧版 Hermes 和 OpenClaw 接管的保留、显式恢复及中断后的事务补偿。v0.14.0 演练覆盖旧绑定、固定端口、环回绕过与故障切换计时器。v0.15.0 演练覆盖节点独立解析、重启恢复与系统 DNS 保持不变。
 
 `scripts/mirror-candidate-integration-test.py` 在一次性 systemd 容器中使用官方 v0.11.0 和候选版本的完整资产，准备本地 TLS 镜像后断开容器外网，验证固定入口首次安装、运行中自更新、完整性检查、防降级及并发拒绝。它只操作本轮临时容器，结束后核对容器与镜像库存；正式发布在公开版本前执行。
 

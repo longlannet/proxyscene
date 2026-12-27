@@ -69,10 +69,10 @@ func TestNodeProbeExplicitTargetIsStrictAndRedacted(t *testing.T) {
 		t.Setenv("PROXYSCENE_TEST_URL", raw)
 		cfg := DefaultConfig()
 		plan, err := cfg.runtimeConfig().applyTo(cfg).nodeProbePlan(scenes)
-		if err != nil || len(plan) != 1 || plan[0].url.String() != raw || plan[0].telegramRedirect || plan.label() != "自定义 HTTPS 目标" {
+		if err != nil || len(plan) != 1 || plan[0].url.String() != raw || plan[0].telegramRedirect || !plan[0].accepts(&http.Response{StatusCode: http.StatusOK}) || plan.label() != "自定义 HTTPS 目标" {
 			t.Fatalf("explicit HTTPS target lost its single-target policy, err=%v", err)
 		}
-		config, err := renderNodeProbeConfig(&parsedNode{Outbound: map[string]any{"protocol": "freedom"}}, plan, 12345, "fixture")
+		config, err := (Config{}).renderNodeProbeConfig(&parsedNode{Outbound: map[string]any{"protocol": "freedom"}}, plan, 12345, "fixture")
 		if err != nil || strings.Contains(string(config), "test-secret") {
 			t.Fatal("could not render probe rules without URL secrets")
 		}
@@ -98,6 +98,7 @@ func TestNodeProbeTelegramRedirectPolicy(t *testing.T) {
 		want     bool
 	}{
 		{http.StatusOK, "", true},
+		{http.StatusNoContent, "", true},
 		{http.StatusFound, bots, true},
 		{http.StatusFound, "", false},
 		{http.StatusFound, "https://example.com/", false},
@@ -106,7 +107,7 @@ func TestNodeProbeTelegramRedirectPolicy(t *testing.T) {
 		{http.StatusTooManyRequests, bots, false},
 	} {
 		resp := &http.Response{StatusCode: tc.status, Header: http.Header{"Location": []string{tc.location}}}
-		if plan[1].accepts(resp) != tc.want || plan[0].accepts(resp) != (tc.status == http.StatusOK) {
+		if plan[1].accepts(resp) != tc.want || plan[0].accepts(resp) != (tc.status == http.StatusNoContent) {
 			t.Errorf("unexpected response policy for %d %q", tc.status, tc.location)
 		}
 	}
@@ -118,7 +119,7 @@ func TestNodeProbeMultiTargetRoutingOnlyAllowsPlannedHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := renderNodeProbeConfig(&parsedNode{Outbound: map[string]any{"protocol": "freedom"}}, plan, 12345, "fixture")
+	config, err := (Config{}).renderNodeProbeConfig(&parsedNode{Outbound: map[string]any{"protocol": "freedom"}}, plan, 12345, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}

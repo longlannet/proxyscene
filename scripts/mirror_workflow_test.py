@@ -185,6 +185,7 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
         pins = dict(zip(versions, digests))
         self.assertEqual(pins["v0.13.0"], "424edc642dd3c6688a4320359ff002a33d1cfabd70ad1b86a80e5a01cbdcaae2")
         self.assertEqual(pins["v0.14.0"], "67f3ddcec8786ff5adea0817cf80a982b5822ce878959a1133ac1c14fb0c8007")
+        self.assertEqual(pins["v0.15.0"], "5bfc3c9b5b2a8c35f2633f9f7b9da89cd213329d23d556206d1f4f1a692e2e8a")
         # Run only the digest lookup, outside both container entry points.
         script = Path(__file__).with_name("systemd-integration-test.sh").read_text()
         lookup = script[:script.index("require_command() {")] + 'upgrade_baseline_identity "$1"\n'
@@ -194,7 +195,7 @@ printf 'verify %s\n' "$stage" >> "$CALLS"
                                     text=True, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split()[0], tag)
-            if tag in ("v0.13.0", "v0.14.0"):
+            if tag in ("v0.13.0", "v0.14.0", "v0.15.0"):
                 self.assertEqual(result.stdout.split()[1], "1.27.5")
 
         evidence = self.root / "proxyscene-systemd-canary-evidence"

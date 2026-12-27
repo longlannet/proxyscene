@@ -213,6 +213,11 @@ func TestCoreNodeFollowRuntime(t *testing.T) {
 				t.Cleanup(func() { runtimePersistStore = orig })
 				runtimePersistStore = func(*App, *Store) error { return failure }
 			}
+			if tc == "switch" {
+				expectSwitchCheck(t, SceneGlobal, SceneDev, SceneTelegram)
+			} else {
+				expectSwitchCheck(t)
+			}
 			err := f.app.nodeCommand([]string{"follow", "all"})
 			if tc == "rollback" {
 				if !errors.Is(err, failure) || f.restarts != 2 || !coreFilesEqual(before, f.file(f.app.cfg.XrayConfig())) {

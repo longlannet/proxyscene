@@ -634,6 +634,7 @@ func TestVMessDuplicateFieldsRejectedExceptReadingOldNodes(t *testing.T) {
 func TestNodeAddOnlySwitchesActiveRouteWhenRequested(t *testing.T) {
 	f, _, _ := runtimeTransactionFixture(t)
 	withTemporaryNodeLocks(t)
+	expectSwitchCheck(t, SceneGlobal)
 	oldID := f.store.DefaultNodeID
 	f.store.SceneNodes[SceneTelegram] = oldID
 	if err := f.app.saveStore(f.store); err != nil {

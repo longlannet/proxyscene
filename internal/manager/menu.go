@@ -96,8 +96,8 @@ func writeMenuSceneSummary(w io.Writer, st *Store) {
 func (a *App) statusMenu() error {
 	for {
 		fmt.Println("\n========== 状态与连接检测 ==========")
-		fmt.Println("1. 查看详细状态\n2. 测试全局代理出网\n3. 查看 Telegram 出口与地址\n4. 默认节点故障切换\n0. 返回")
-		choice, err := menuInput("请输入选项 [0-4，q 返回]: ")
+		fmt.Println("1. 查看详细状态\n2. 检测 DNS 和全局代理出网\n3. 查看 Telegram 出口与地址\n4. 默认节点故障切换\n5. 节点独立解析\n0. 返回")
+		choice, err := menuInput("请输入选项 [0-5，q 返回]: ")
 		if errors.Is(err, errMenuCancelled) || (err == nil && choice == "0") {
 			return nil
 		}
@@ -113,8 +113,10 @@ func (a *App) statusMenu() error {
 			err = a.telegramStatus()
 		case "4":
 			err = a.failoverMenu()
+		case "5":
+			err = a.dnsMenu()
 		default:
-			fmt.Println("无效选项，请输入 0-4")
+			fmt.Println("无效选项，请输入 0-5")
 		}
 		if err := reportMenuAction(err); err != nil {
 			return err

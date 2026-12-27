@@ -39,6 +39,7 @@ const (
 )
 
 type Config struct {
+	NodeDNS              bool `json:",omitempty"`
 	CoreDir              string
 	ProxyHost            string
 	DevHTTPPort          int
@@ -211,6 +212,7 @@ func (c Config) Validate() error {
 const runtimeConfigVersion = 1
 
 type RuntimeConfig struct {
+	NodeDNS              bool     `json:"node_dns,omitempty"`
 	Version              int      `json:"version"`
 	ProxyHost            string   `json:"proxy_host"`
 	DevHTTPPort          int      `json:"dev_http_port"`
@@ -300,6 +302,7 @@ func runtimeBoolEnv(key string, fallback bool) (bool, bool) {
 
 func (c Config) runtimeConfig() *RuntimeConfig {
 	return &RuntimeConfig{
+		NodeDNS:              c.NodeDNS,
 		Version:              runtimeConfigVersion,
 		ProxyHost:            c.ProxyHost,
 		DevHTTPPort:          c.DevHTTPPort,
@@ -319,6 +322,7 @@ func (r *RuntimeConfig) applyTo(c Config) Config {
 	if r == nil {
 		return c
 	}
+	c.NodeDNS = r.NodeDNS
 	c.ProxyHost = r.ProxyHost
 	c.DevHTTPPort = r.DevHTTPPort
 	c.TGHTTPPort = r.TGHTTPPort
@@ -376,6 +380,7 @@ func runtimeConfigsEqual(left, right *RuntimeConfig) bool {
 		return left == nil && right == nil
 	}
 	return left.Version == right.Version &&
+		left.NodeDNS == right.NodeDNS &&
 		left.ProxyHost == right.ProxyHost &&
 		left.DevHTTPPort == right.DevHTTPPort &&
 		left.TGHTTPPort == right.TGHTTPPort &&
