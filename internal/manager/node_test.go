@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -235,12 +236,14 @@ func TestSanitizeNodeName(t *testing.T) {
 }
 
 func TestExtractNodeURLsBoundary(t *testing.T) {
-	if got, _ := extractNodeURLsLimited("xvless://a@h:1", -1); len(got) != 0 {
-		t.Fatalf("词中出现的 scheme 不应匹配，得到 %v", got)
+	// Unknown schemes must be counted, not reinterpreted as embedded VLESS.
+	unknown := "xvless://a@h:1"
+	if got, _, _ := extractSubscriptionURLsLimited(unknown, -1); len(got) != 1 || got[0] != unknown {
+		t.Fatalf("unexpected handling of unknown scheme: %v", got)
 	}
-	got, _ := extractNodeURLsLimited("vless://a@h:1\ntrojan://p@h:2", -1)
-	if len(got) != 2 {
-		t.Fatalf("换行分隔的两个链接应都提取，得到 %v", got)
+	got, incomplete, tooMany := extractSubscriptionURLsLimited("vless://a@h:1\ntrojan://p@h:2", -1)
+	if len(got) != 2 || incomplete || tooMany {
+		t.Fatal("two complete lines should be accepted")
 	}
 }
 
@@ -364,28 +367,27 @@ func TestSanitizeNodeNameRemovesUnicodeFormatControls(t *testing.T) {
 	}
 }
 
-func TestNodeLimitsAndIndexedDeduplication(t *testing.T) {
+func TestNodeLimitsAndManualDeduplication(t *testing.T) {
 	a := testApp(t)
 	if _, err := prepareNode(strings.Repeat("x", maxNodeURLBytes+1)); err == nil {
 		t.Fatalf("oversized node URL must be rejected")
 	}
 	st := newStore()
-	index := map[string]int{}
 	prepared, err := prepareNode("trojan://secret@example.com:443")
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := a.addPreparedNodeIndexed(st, prepared, "", "", index)
+	id, err := a.addPreparedNode(st, prepared, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := a.addPreparedNodeIndexed(st, prepared, "", "", index)
+	second, err := a.addPreparedNode(st, prepared, "", "")
 	if err != nil || second != id || len(st.Nodes) != 1 {
-		t.Fatalf("indexed dedupe failed: second=%q len=%d err=%v", second, len(st.Nodes), err)
+		t.Fatalf("manual dedupe failed: second=%q len=%d err=%v", second, len(st.Nodes), err)
 	}
 	full := newStore()
 	full.Nodes = make([]Node, maxTotalNodes)
-	if _, err := a.addPreparedNodeIndexed(full, prepared, "", "", nil); err == nil {
+	if _, err := a.addPreparedNode(full, prepared, "", ""); err == nil {
 		t.Fatalf("node total limit must be enforced")
 	}
 }
@@ -862,13 +864,14 @@ func TestMergeSpeedResultsRequiresUnchangedIDAndURL(t *testing.T) {
 	}
 }
 
-func TestRunSpeedTestsWithMapsResultsAndBoundsConcurrency(t *testing.T) {
+func TestNodeProbeBatchMapsResultsAndBoundsConcurrency(t *testing.T) {
 	nodes := make([]Node, 30)
 	for i := range nodes {
 		nodes[i].ID = newNodeID()
+		nodes[i].RawURL = "trojan://secret@node-" + itoa(i) + ".example:443"
 	}
 	var active, maximum int32
-	results := runSpeedTestsWith(nodes, func(n Node) error {
+	results, err := runNodeProbeBatch(t.Context(), nodes, nodeProbeConcurrency, func(_ context.Context, n Node) (time.Duration, error) {
 		current := atomic.AddInt32(&active, 1)
 		for {
 			old := atomic.LoadInt32(&maximum)
@@ -879,12 +882,15 @@ func TestRunSpeedTestsWithMapsResultsAndBoundsConcurrency(t *testing.T) {
 		time.Sleep(time.Millisecond)
 		atomic.AddInt32(&active, -1)
 		if n.ID == nodes[0].ID {
-			return errors.New("unreachable")
+			return 0, errors.New("unreachable")
 		}
-		return nil
+		return time.Millisecond, nil
 	})
-	if maximum > 10 {
-		t.Fatalf("speed test concurrency=%d, want <=10", maximum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if maximum > nodeProbeConcurrency {
+		t.Fatalf("speed test concurrency=%d, want <=%d", maximum, nodeProbeConcurrency)
 	}
 	if len(results) != len(nodes) || results[0].Success || results[0].NodeID != nodes[0].ID {
 		t.Fatalf("speed results mismatch: %+v", results[0])

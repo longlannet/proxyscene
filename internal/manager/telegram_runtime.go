@@ -100,7 +100,7 @@ func effectiveTelegramTargetUnitContentWithoutDropIn(target systemdTargetName, i
 		roots = userUnitSearchRootSpecsFor(identity.Home, strconv.Itoa(identity.UID))
 	} else {
 		for _, root := range systemUnitSearchRoots() {
-			roots = append(roots, unitSearchRoot{Path: root, Manage: true})
+			roots = append(roots, unitSearchRoot{Path: root})
 		}
 	}
 	paths := make([]string, 0, len(roots))

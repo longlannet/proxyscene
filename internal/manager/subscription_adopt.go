@@ -93,12 +93,13 @@ func (a *App) adoptSubscriptionNodesMenu() error {
 		return err
 	}
 	fmt.Println("以下历史或手动节点尚未由订阅管理；请只选择确认来自该订阅的节点，勿选择其他独立添加的节点：")
+	short := menuShortNodeIDs(candidates)
 	for i, node := range candidates.Nodes {
 		usage := "备用"
 		if st.DefaultNodeID == node.ID || st.selectedNodeID(SceneGlobal) == node.ID || st.selectedNodeID(SceneDev) == node.ID || st.selectedNodeID(SceneTelegram) == node.ID {
 			usage = "当前选用，若订阅撤回则在更新时替换"
 		}
-		fmt.Printf("%d. %s [%s] ID:%s；%s\n", i+1, sanitizeDisplayText(node.Name, 100), node.Protocol, menuShortNodeID(candidates, node.ID), usage)
+		fmt.Printf("%d. %s [%s] ID:%s；%s\n", i+1, sanitizeDisplayText(node.Name, 100), node.Protocol, short[node.ID], usage)
 	}
 	input, err := menuInput("节点序号或 ID，可用逗号或空格分隔（留空或 q 取消）: ")
 	if err != nil {
@@ -124,7 +125,7 @@ func (a *App) adoptSubscriptionNodesMenu() error {
 	}
 	fmt.Printf("以下 %d 个节点将交由订阅 %s 管理（保留已有来源）：\n", len(nodeIDs), sourceID[:16])
 	for _, id := range nodeIDs {
-		fmt.Printf("- %s [ID:%s]\n", sanitizeDisplayText(st.findNode(id).Name, 100), menuShortNodeID(candidates, id))
+		fmt.Printf("- %s [ID:%s]\n", sanitizeDisplayText(st.findNode(id).Name, 100), short[id])
 	}
 	fmt.Println("下次更新时，所有来源均已移除的节点将被删除；当前选用的节点若被撤回，将自动选择替代节点并同步代理配置。")
 	confirmed, err := menuConfirm("确认这些节点来自该订阅并交由订阅管理？")

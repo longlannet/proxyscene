@@ -21,13 +21,7 @@ func stubTelegramServiceState(t *testing.T, state telegramServiceState) {
 func TestTelegramStatusDoesNotTreatInactiveServiceAsConnected(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
 	stubTelegramServiceState(t, telegramServiceState{LoadState: "loaded", ActiveState: "inactive"})
-	desired := []byte("[Service]\n" + telegramProxySystemdEnvironmentLines(h.app.cfg))
-	if _, err := h.app.prepareHermesTelegramApply(h.target(), desired); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.app.commitHermesTelegramApply(h.target()); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, h.target())
 	before, err := os.ReadFile(h.app.telegramProxyJournalPath())
 	if err != nil {
 		t.Fatal(err)
@@ -58,12 +52,7 @@ func TestTelegramStatusOpenClawChecksConfigAndIdentity(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{}`)
 	stubTelegramServiceState(t, telegramServiceState{LoadState: "loaded", ActiveState: "active"})
 	target := h.target("openclaw-gateway.service")
-	if _, _, err := h.app.applyOpenClawTelegramProxy(target, h.app.cfg.HTTPAddr(SceneTelegram)); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.app.commitOpenClawTelegramProxyApply(target); err != nil {
-		t.Fatal(err)
-	}
+	h.seedOwned(t, target, h.app.cfg.HTTPAddr(SceneTelegram))
 	rows, err := h.app.telegramTargetStatuses()
 	if err != nil || len(rows) != 1 || rows[0].Config != "已写入并核对" || rows[0].Service != "运行中" {
 		t.Fatalf("unexpected status: %+v, %v", rows, err)

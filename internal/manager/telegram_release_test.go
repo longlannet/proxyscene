@@ -24,7 +24,7 @@ func newTelegramReleaseFixture(t *testing.T) *telegramReleaseFixture {
 	h := newTelegramJournalTestHarness(t)
 	f := &telegramReleaseFixture{telegramJournalTestHarness: h}
 	root := filepath.Join(h.dir, "units")
-	f.roots = []unitSearchRoot{{Path: root, Manage: true}}
+	f.roots = []unitSearchRoot{{Path: root}}
 	f.unitPath = filepath.Join(root, h.target().Service)
 	h.systemPath = filepath.Join(f.unitPath+".d", telegramManagedDropInName)
 	h.legacyPath = filepath.Join(f.unitPath+".d", "10-openclaw-hermes-telegram-proxy.conf")
@@ -109,7 +109,7 @@ func TestLegacyTelegramReleaseProjectsExactOwnedDropInWithoutWriting(t *testing.
 	if err := telegramValidateHermesTarget(f.target(), nil, ""); err == nil || !strings.Contains(err.Error(), "EnvironmentFile") {
 		t.Fatalf("enable unexpectedly accepted the legacy EnvironmentFile: %v", err)
 	}
-	plan, err := f.app.planTelegramSelection(st, nil, false, nil)
+	plan, err := f.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestLegacyTelegramReleaseProjectionRetainsAllOtherSafetyChecks(t *testing.T
 				f.writeUnit(t, "EnvironmentFile=-/etc/operator.env\n")
 			case "lower-priority same basename":
 				vendor := filepath.Join(f.dir, "vendor")
-				f.roots = append(f.roots, unitSearchRoot{Path: vendor, Manage: true})
+				f.roots = append(f.roots, unitSearchRoot{Path: vendor})
 				path := filepath.Join(vendor, f.target().Service+".d", filepath.Base(f.legacyPath))
 				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 					t.Fatal(err)
@@ -173,7 +173,7 @@ func TestLegacyTelegramReleaseProjectionRetainsAllOtherSafetyChecks(t *testing.T
 				}
 			}
 			before, _ := os.ReadFile(f.legacyPath)
-			if _, err := f.app.planTelegramSelection(st, nil, false, nil); err == nil {
+			if _, err := f.app.planTelegramRelease(st); err == nil {
 				t.Fatal("unsafe legacy release accepted")
 			}
 			after, err := os.ReadFile(f.legacyPath)
@@ -187,15 +187,10 @@ func TestLegacyTelegramReleaseProjectionRetainsAllOtherSafetyChecks(t *testing.T
 func TestModernTelegramExplicitReleaseDoesNotRequireProxyRouting(t *testing.T) {
 	f := newTelegramReleaseFixture(t)
 	st := newStore()
-	if _, err := f.app.applyTelegram(st, []systemdTargetName{f.target()}); err != nil {
-		t.Fatal(err)
-	}
+	f.seedLegacyHermes(t, f.app, f.target())
 	f.calls = 0
 	f.writeUnit(t, "Environment=NO_PROXY=*\n")
-	if _, err := f.app.planTelegramSelection(st, []systemdTargetName{f.target()}, true, nil); err == nil {
-		t.Fatal("enable accepted a Telegram proxy bypass")
-	}
-	plan, err := f.app.planTelegramSelection(st, nil, false, nil)
+	plan, err := f.app.planTelegramRelease(st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,11 +208,9 @@ func TestModernTelegramExplicitReleaseDoesNotRequireProxyRouting(t *testing.T) {
 	}
 }
 
-func TestTelegramApplyFinalRestartGuardStillRejectsNewProxyBypass(t *testing.T) {
+func TestTelegramRecoveryFinalRestartGuardStillRejectsNewProxyBypass(t *testing.T) {
 	f := newTelegramReleaseFixture(t)
-	if _, err := f.app.applyTelegram(newStore(), []systemdTargetName{f.target()}); err != nil {
-		t.Fatal(err)
-	}
+	f.seedLegacyHermes(t, f.app, f.target())
 	journal := f.journal(t)
 	entry := journal.Targets[canonicalTelegramTargetName(f.target())]
 	entry.Phase = telegramPhasePrepared
@@ -244,9 +237,7 @@ func TestTelegramApplyFinalRestartGuardStillRejectsNewProxyBypass(t *testing.T) 
 
 func TestTelegramCompensationRestoringManagedProxyKeepsStrictRestartGuard(t *testing.T) {
 	f := newTelegramReleaseFixture(t)
-	if _, err := f.app.applyTelegram(newStore(), []systemdTargetName{f.target()}); err != nil {
-		t.Fatal(err)
-	}
+	f.seedLegacyHermes(t, f.app, f.target())
 	journal := f.journal(t)
 	entry := journal.Targets[canonicalTelegramTargetName(f.target())]
 	before := *entry

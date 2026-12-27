@@ -62,55 +62,49 @@ func TestSubscriptionSyncRepairsLegacyAccumulationAfterExplicitAdoption(t *testi
 		if len(got.Nodes) != 16 || got.DefaultNodeID != manual.ID || !reflect.DeepEqual(*got.findNode(manual.ID), manual) {
 			t.Fatalf("round %d retained old copies or modified manual selection: count=%d default=%s", round, len(got.Nodes), got.DefaultNodeID)
 		}
+		// The exact incoming row takes precedence over an older alias.
 		for i := range 10 {
 			id := fmt.Sprintf("legacy-%d", i)
-			if i < 6 {
-				if got.findNode(id) == nil || got.SpeedResults[id].LatencyMS != int64(i+1) {
-					t.Fatalf("round %d lost matching legacy node identity or speed: %s", round, id)
-				}
-			} else {
-				if got.findNode(id) != nil {
-					t.Fatalf("round %d retained withdrawn legacy node %s", round, id)
-				}
-				if _, exists := got.SpeedResults[id]; exists {
-					t.Fatalf("round %d retained withdrawn node speed %s", round, id)
-				}
+			if got.findNode(id) != nil {
+				t.Fatalf("round %d retained withdrawn legacy node %s", round, id)
+			}
+			if _, exists := got.SpeedResults[id]; exists {
+				t.Fatalf("round %d retained withdrawn node speed %s", round, id)
+			}
+		}
+		for i, n := range current {
+			if got.Nodes[i+1].ID != n.ID || got.SpeedResults[n.ID].LatencyMS != 20 {
+				t.Fatalf("round %d lost the exact incoming row's identity, position or speed", round)
 			}
 		}
 		assertSubscriptionStoreUnchanged(t, a, got)
 	}
 }
 
-func TestSubscriptionSyncEquivalentKeeperPriority(t *testing.T) {
-	for _, kind := range []string{"selected", "manual", "first"} {
-		t.Run(kind, func(t *testing.T) {
-			anchor := reconcileTestNode(t, "anchor", false)
-			first := reconcileTestNode(t, "first", true, reconcileSourceA)
-			second := first
-			second.ID, second.RawURL = "second", first.RawURL+"#second"
-			if kind == "manual" {
-				second.SubscriptionManaged = false
-			}
-			st := reconcileTestStore(anchor, first, second)
-			if kind == "selected" {
-				st.SceneNodes[SceneTelegram] = second.ID
-			}
-			wantID := second.ID
-			if kind == "first" {
-				wantID = first.ID
-			}
-			incoming := first
-			incoming.RawURL += "#incoming"
-			for range 2 {
-				changes, err := reconcileSubscriptions(st, []preparedSubscription{reconcileTestRefresh(t, reconcileSourceA, incoming)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(st.Nodes) != 2 || st.findNode(wantID) == nil || changes.Added != 0 || changes.Existing != 1 {
-					t.Fatalf("wrong equivalent keeper: nodes=%d keeper=%s changes=%+v", len(st.Nodes), wantID, changes)
-				}
-			}
-		})
+func TestSubscriptionSyncAmbiguousRenameDoesNotCopyUserMetadata(t *testing.T) {
+	first := reconcileTestNode(t, "first", true, reconcileSourceA)
+	second := first
+	second.ID, second.RawURL, second.Name = "second", first.RawURL+"#second", "custom remark"
+	st := reconcileTestStore(first, second)
+	st.SceneNodes[SceneTelegram] = second.ID
+	st.SpeedResults[second.ID] = SpeedResult{NodeID: second.ID, Success: true}
+	incoming := first
+	incoming.RawURL += "#incoming"
+	fresh := []preparedSubscription{reconcileTestRefresh(t, reconcileSourceA, incoming)}
+	changes, err := reconcileSubscriptions(st, fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Nodes) != 1 || st.Nodes[0].Name != "incoming" || changes.Added != 1 || changes.Removed != 2 || changes.Reselected != 2 || len(st.SpeedResults) != 0 {
+		t.Fatalf("ambiguous rename copied stale metadata: %+v", changes)
+	}
+	id := st.Nodes[0].ID
+	if id == first.ID || id == second.ID || st.DefaultNodeID != id || st.SceneNodes[SceneTelegram] != id {
+		t.Fatal("withdrawn aliases must select the surviving equivalent connection")
+	}
+	before := cloneStore(st)
+	if _, err := reconcileSubscriptions(st, fresh); err != nil || !reflect.DeepEqual(st, before) {
+		t.Fatalf("next identical refresh lost the new identity: %v", err)
 	}
 }
 

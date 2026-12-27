@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -844,12 +845,16 @@ func (a *App) coreBeforeIdentity(p *runtimeCorePlan) (localUserIdentity, error) 
 	return identity, validateCoreIdentity(user, identity)
 }
 
-func (a *App) checkCoreConfigSnapshot(data []byte) error {
+func (a *App) checkCoreConfigSnapshot(data []byte) (retErr error) {
 	dir, err := os.MkdirTemp("", "proxyscene-config-check-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("清理 Xray 临时配置失败：%w", err))
+		}
+	}()
 	path := filepath.Join(dir, "config.json")
 	if err := writeFileAtomic(path, data, 0600); err != nil {
 		return err

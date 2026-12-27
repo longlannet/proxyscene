@@ -438,11 +438,27 @@ func runNodeProbes(ctx context.Context, nodes []Node, workers int, probe func(co
 			}
 		}()
 	}
-	for i := range nodes {
+	// Several labels can describe the same outbound. Queue only the first,
+	// then copy its complete result after all workers have finished.
+	first := make(map[string]int, len(nodes))
+	aliases := make(map[int]int)
+	for i, n := range nodes {
+		if ctx.Err() == nil {
+			key := subscriptionNodeIdentity(n.RawURL)
+			if original, ok := first[key]; ok {
+				aliases[i] = original
+				continue
+			}
+			first[key] = i
+		}
 		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
+	for i, original := range aliases {
+		results[i] = results[original]
+		results[i].NodeID = nodes[i].ID
+	}
 	return results
 }
 

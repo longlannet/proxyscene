@@ -363,7 +363,7 @@ func (a *App) planRuntimeMutation(before, candidate *Store, mode storeRuntimeSyn
 		scenes = append(scenes, SceneTelegram)
 		planningStore := cloneStore(candidate)
 		planningStore.RuntimeConfig = before.RuntimeConfig
-		plan.telegram, err = next.planTelegram(planningStore, false)
+		plan.telegram, err = next.planTelegramRelease(planningStore)
 		if err != nil {
 			return nil, err
 		}

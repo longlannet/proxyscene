@@ -33,12 +33,6 @@ func TestRuntimeRejectsNewLegacyTakeoverBeforeProductionEffects(t *testing.T) {
 	before, _ := os.ReadFile(f.app.cfg.StorePath())
 	config := f.file(f.app.cfg.XrayConfig())
 	unit := f.file(f.unit)
-	old := telegramDiscoverTargetNames
-	t.Cleanup(func() { telegramDiscoverTargetNames = old })
-	telegramDiscoverTargetNames = func() ([]string, error) {
-		t.Fatal("a new mutation attempted to discover gateways")
-		return nil, nil
-	}
 	err := f.app.commitStoreMutation(f.store, func(s *Store) error { s.SceneEnabled[SceneTelegram] = true; return nil }, storeRuntimeSyncTelegram)
 	if err == nil || !strings.Contains(err.Error(), "旧版 Telegram 接管") {
 		t.Fatalf("expected legacy takeover refusal: %v", err)
@@ -115,9 +109,6 @@ func TestRuntimeRecoverAfterStartedGlobalUsesFixedSnapshot(t *testing.T) {
 	if _, err := os.Stat(profile); err != nil {
 		t.Fatal("fixture did not apply Global")
 	}
-	old := telegramDiscoverTargetNames
-	t.Cleanup(func() { telegramDiscoverTargetNames = old })
-	telegramDiscoverTargetNames = func() ([]string, error) { t.Fatal("recovery rediscovered targets"); return nil, nil }
 	restarted := NewApp(f.app.cfg)
 	recovered, err := restarted.recoverRuntimeTransition()
 	if err != nil || !recovered {
@@ -236,20 +227,12 @@ func TestRuntimeTelegramLegacyMigration(t *testing.T) {
 				return run(label, args...)
 			}
 			f.store.SceneEnabled[SceneTelegram] = active
-			if _, err := f.app.applyTelegram(f.store, []systemdTargetName{h.target()}); err != nil {
-				t.Fatal(err)
-			}
+			h.seedLegacyHermes(t, f.app, h.target())
 			if err := f.app.saveStore(f.store); err != nil {
 				t.Fatal(err)
 			}
 			original := f.file(h.systemPath)
 			restarts = 0
-			old := telegramDiscoverTargetNames
-			t.Cleanup(func() { telegramDiscoverTargetNames = old })
-			telegramDiscoverTargetNames = func() ([]string, error) {
-				t.Fatal("upgrade tried to discover new gateways")
-				return nil, nil
-			}
 			if err := f.app.bootRestoreWithStore(f.store, f.app.commitStoreMutation); err != nil {
 				t.Fatal(err)
 			}

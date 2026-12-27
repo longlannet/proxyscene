@@ -77,16 +77,10 @@ func writeMenuSceneSummary(w io.Writer, st *Store) {
 	fmt.Fprintln(w, "配置开关与选用节点：")
 	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
 		id := st.selectedNodeID(scene)
-		selection := "跟随默认"
-		if st.SceneNodes[scene] != "" && st.SceneNodes[scene] == id {
-			selection = "单独指定"
-		}
+		selection := sceneNodeSelection(st, scene)
 		mode := onOff(st.SceneEnabled[scene])
 		if scene == SceneTelegram {
 			mode = telegramMode(st)
-			if !st.SceneEnabled[scene] {
-				selection += "，节点未使用"
-			}
 		}
 		fmt.Fprintf(w, "  %s：%s；%s（%s）\n", menuSceneName(scene), mode, menuNodeLabel(st, id), selection)
 	}
@@ -96,7 +90,7 @@ func writeMenuSceneSummary(w io.Writer, st *Store) {
 func (a *App) statusMenu() error {
 	for {
 		fmt.Println("\n========== 状态与连接检测 ==========")
-		fmt.Println("1. 查看详细状态\n2. 检测 DNS 和全局代理出网\n3. 查看 Telegram 出口与地址\n4. 默认节点故障切换\n5. 节点独立解析\n0. 返回")
+		fmt.Println("1. 查看详细状态\n2. 检测 DNS 和实际代理入口\n3. 查看 Telegram 出口与地址\n4. 默认节点故障切换\n5. 节点独立解析\n0. 返回")
 		choice, err := menuInput("请输入选项 [0-5，q 返回]: ")
 		if errors.Is(err, errMenuCancelled) || (err == nil && choice == "0") {
 			return nil
@@ -108,7 +102,7 @@ func (a *App) statusMenu() error {
 		case "1":
 			err = a.status()
 		case "2":
-			err = a.testProxy()
+			err = a.testProxyMenu()
 		case "3":
 			err = a.telegramStatus()
 		case "4":

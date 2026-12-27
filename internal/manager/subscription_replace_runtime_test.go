@@ -190,7 +190,7 @@ func TestSubscriptionReplacementWithoutEnabledConnectionChangeDoesNotRestart(t *
 			incoming := reconcileTestNode(t, "new", false)
 			if equivalentSelection {
 				keeper.RawURL = old.RawURL + "#keeper"
-				incoming.RawURL = old.RawURL + "#refreshed"
+				incoming.RawURL = keeper.RawURL
 			}
 			f.store = reconcileTestStore(keeper, old)
 			f.store.SceneEnabled[SceneGlobal] = true

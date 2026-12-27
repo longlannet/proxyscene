@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
@@ -28,6 +29,7 @@ type failoverState struct {
 	Version     int    `json:"version"`
 	EnabledAt   int64  `json:"enabled_at"`
 	Generation  uint64 `json:"generation"`
+	Route       string `json:"route,omitempty"`
 	LastFailure int64  `json:"last_failure"`
 	Failures    int    `json:"failures"`
 	Next        int    `json:"next"`
@@ -37,10 +39,40 @@ func (f failoverState) reset() failoverState {
 	return failoverState{Version: 1, EnabledAt: f.EnabledAt}
 }
 
-func (f failoverState) forStore(st *Store, now time.Time) failoverState {
-	if f.Generation != st.Generation || now.Unix() < f.LastFailure || now.Unix()-f.LastFailure > 15*60 {
-		return f.reset()
+// A rename, a new speed result or a reordered list advances the Store but
+// does not change what the timer is checking. Keep only a digest on disk.
+// This key applies between rounds; in-flight checks still compare all state.
+func failoverRoute(st *Store) string {
+	scenes := defaultProxyScenes(st)
+	if len(scenes) == 0 {
+		return ""
 	}
+	node := st.findNode(st.selectedNodeID(scenes[0]))
+	if node == nil {
+		return ""
+	}
+	data, err := json.Marshal(struct {
+		Connection string
+		Scenes     []Scene
+		Runtime    *RuntimeConfig
+	}{subscriptionNodeIdentity(node.RawURL), scenes, st.RuntimeConfig})
+	if err != nil {
+		return ""
+	}
+	return contentDigest(data)
+}
+
+func (f failoverState) forStore(st *Store, now time.Time) failoverState {
+	route := failoverRoute(st)
+	// A previous version may have recorded only the generation.
+	same := f.Route == route
+	if f.Route == "" {
+		same = f.Generation == st.Generation
+	}
+	if !same || now.Unix() < f.LastFailure || now.Unix()-f.LastFailure > 15*60 {
+		f = f.reset()
+	}
+	f.Generation, f.Route = st.Generation, route
 	return f
 }
 
@@ -85,7 +117,6 @@ func checkDefaultNode(ctx context.Context, st *Store, state failoverState, now t
 		return state.reset(), "", nil
 	}
 	next := state.forStore(st, now)
-	next.Generation = st.Generation
 	next.LastFailure = now.Unix()
 	next.Failures = min(next.Failures+1, failoverThreshold)
 	if next.Failures < failoverThreshold || len(st.Nodes) < 2 {
@@ -93,10 +124,21 @@ func checkDefaultNode(ctx context.Context, st *Store, state failoverState, now t
 	}
 
 	var candidates []Node
+	seen := map[string]bool{subscriptionNodeIdentity(current.RawURL): true}
 	for _, n := range st.Nodes {
-		if n.ID != current.ID {
-			candidates = append(candidates, n)
+		if err := ctx.Err(); err != nil {
+			return state, "", err
 		}
+		key := subscriptionNodeIdentity(n.RawURL)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		candidates = append(candidates, n)
+	}
+	if len(candidates) == 0 {
+		next.Next = 0
+		return next, "", nil
 	}
 	// At most six alternatives. Even with a single worker each launch and
 	// request shares a 15 s limit, within the two minute budget.
@@ -172,6 +214,9 @@ func (a *App) failoverCheck(probe failoverProbe) error {
 			return err
 		}
 		if len(defaultProxyScenes(snapshot)) == 0 {
+			if before.Failures != 0 {
+				return a.saveFailover(before.reset())
+			}
 			return nil
 		}
 		if service, err = coreReadService(a); err != nil {

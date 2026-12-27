@@ -10,9 +10,7 @@ import (
 
 func TestHermesStartsDuringPreflightStillRequiresMessagePolicy(t *testing.T) {
 	h := newTelegramJournalTestHarness(t)
-	if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{h.target()}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedLegacyHermes(t, h.app, h.target())
 	journal := h.journal(t)
 	entry := journal.Targets[canonicalTelegramTargetName(h.target())]
 	entry.Phase = telegramPhasePrepared
@@ -89,7 +87,7 @@ func TestLegacyHermesRejectedRestartRestoresDropInAndKeepsEvidence(t *testing.T)
 		t.Fatalf("unsafe legacy cleanup ran service command: %v", args)
 		return nil
 	}
-	err := h.app.cleanupLegacyTelegramTargets(st, map[string]bool{}, map[string]bool{})
+	err := h.app.cleanupLegacyTelegramTargets(st)
 	if !errors.Is(err, unsafePolicy) {
 		t.Fatalf("unsafe policy was not reported: %v", err)
 	}
@@ -119,7 +117,7 @@ func TestLegacyHermesRollbackPreservesConcurrentAdministratorReplacement(t *test
 		t.Fatalf("failed create-only rollback must not operate service: %v", args)
 		return nil
 	}
-	err := h.app.cleanupLegacyTelegramTargets(st, map[string]bool{}, map[string]bool{})
+	err := h.app.cleanupLegacyTelegramTargets(st)
 	if !errors.Is(err, unsafePolicy) {
 		t.Fatalf("unsafe policy was not reported: %v", err)
 	}

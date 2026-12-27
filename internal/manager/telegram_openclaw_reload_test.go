@@ -175,14 +175,12 @@ func setupOpenClawReloadFixture(t *testing.T, initial string) (*openClawTestHarn
 
 func TestOpenClawReloadApplyAndRestoreAcknowledged(t *testing.T) {
 	h, target, plan, changed := setupOpenClawReloadFixture(t, `{"channels":{"telegram":{"botToken":"test"}}}`)
-	if _, _, err := h.app.applyOpenClawTelegramProxy(target, "http://127.0.0.1:7890"); err != nil {
-		t.Fatal(err)
-	}
+	h.seedRecovering(t, target, "http://127.0.0.1:7890")
 	*changed = true
 	if handled, err := h.app.finishOpenClawTelegramReload(target, plan); err != nil || !handled {
 		t.Fatalf("handled=%v error=%v", handled, err)
 	}
-	if err := h.app.commitOpenClawTelegramProxyApply(target); err != nil {
+	if err := h.app.commitRecoveredOpenClawTelegramProxy(target); err != nil {
 		t.Fatal(err)
 	}
 	// Restore is bound to the journal's original absence, not a hardcoded URL.
@@ -201,9 +199,7 @@ func TestOpenClawReloadRejectsStaleOrChangedEvidence(t *testing.T) {
 	for _, mode := range []string{"stale hash", "stale channel", "different proxy", "different invocation", "rpc unavailable", "concurrent edit", "identity drift"} {
 		t.Run(mode, func(t *testing.T) {
 			h, target, plan, changed := setupOpenClawReloadFixture(t, `{"channels":{"telegram":{"botToken":"test"}}}`)
-			if _, _, err := h.app.applyOpenClawTelegramProxy(target, "http://127.0.0.1:7890"); err != nil {
-				t.Fatal(err)
-			}
+			h.seedRecovering(t, target, "http://127.0.0.1:7890")
 			*changed = true
 			baseRPC := openClawReloadRPC
 			openClawReloadRPC = func(ctx context.Context, target systemdTargetName, plan *openClawTelegramReloadPlan, method string, result any) error {
@@ -273,9 +269,7 @@ func TestOpenClawReloadInactiveNeverCallsRPC(t *testing.T) {
 	if !plan.inactive {
 		t.Fatal("inactive state not recorded")
 	}
-	if _, _, err := h.app.applyOpenClawTelegramProxy(target, "http://127.0.0.1:7890"); err != nil {
-		t.Fatal(err)
-	}
+	h.seedRecovering(t, target, "http://127.0.0.1:7890")
 	if handled, err := h.app.finishOpenClawTelegramReload(target, plan); err != nil || !handled {
 		t.Fatalf("handled=%v error=%v", handled, err)
 	}
@@ -314,7 +308,7 @@ func TestOpenClawReloadOutputBoundedAndRootPathGuarded(t *testing.T) {
 
 func TestOpenClawReloadPreservesAdministratorProxyOnRestore(t *testing.T) {
 	h, target, _, changed := setupOpenClawReloadFixture(t, `{"channels":{"telegram":{"botToken":"test"}}}`)
-	h.applyAndCommit(t, target, "http://127.0.0.1:7890")
+	h.seedOwned(t, target, "http://127.0.0.1:7890")
 	admin := []byte(`{"channels":{"telegram":{"botToken":"test","proxy":"http://127.0.0.1:9999"}}}`)
 	if err := os.WriteFile(h.configPath, admin, 0o600); err != nil {
 		t.Fatal(err)

@@ -16,7 +16,7 @@ func TestRuntimeRemoveAllNodesUnsettledRestartRetainsRecovery(t *testing.T) {
 	telegramLookupUserIdentity = openClawLookupUserIdentity
 	claw.app.cfg.ManageOpenClawConfig = true
 	target := claw.target("openclaw-unsettled.service")
-	claw.applyAndCommit(t, target, claw.app.cfg.HTTPAddr(SceneTelegram))
+	claw.seedOwned(t, target, claw.app.cfg.HTTPAddr(SceneTelegram))
 	f.core.store.RuntimeConfig = claw.app.cfg.runtimeConfig()
 	if err := claw.app.saveStore(f.core.store); err != nil {
 		t.Fatal(err)
@@ -91,12 +91,6 @@ func TestRuntimeRemoveAllNodesUnsettledRestartRetainsRecovery(t *testing.T) {
 	}
 	pendingOwnership := claw.journal(t)
 	commands, hermesRestarts := len(f.core.commands), f.restarts
-	oldDiscover := telegramDiscoverTargetNames
-	t.Cleanup(func() { telegramDiscoverTargetNames = oldDiscover })
-	telegramDiscoverTargetNames = func() ([]string, error) {
-		t.Fatal("recovery rediscovered services instead of using its fixed targets")
-		return nil, nil
-	}
 	for _, state := range []string{"active", "inactive"} {
 		activeState = state
 		recovered, err := NewApp(claw.app.cfg).recoverRuntimeTransition()

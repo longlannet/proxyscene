@@ -398,10 +398,6 @@ func openClawTelegramProxyLexeme(raw []byte) (string, bool, error) {
 	return string(doc.raw[proxy.value.start:proxy.value.end]), true, nil
 }
 
-func setOpenClawJSON5Proxy(raw []byte, value json.RawMessage, present, structureRecorded, channelsPresent, telegramPresent bool) ([]byte, bool, error) {
-	return setOpenClawJSON5ProxySource(raw, value, value, present, structureRecorded, channelsPresent, telegramPresent)
-}
-
 func setOpenClawJSON5ProxySource(raw []byte, value json.RawMessage, source []byte, present, structureRecorded, channelsPresent, telegramPresent bool) ([]byte, bool, error) {
 	doc, err := parseOpenClawJSON5(raw)
 	if err != nil {

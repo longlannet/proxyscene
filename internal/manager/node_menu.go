@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -15,7 +16,7 @@ func (a *App) nodeMenu() error {
 			return err
 		}
 		fmt.Println("\n========== 节点管理 ==========")
-		fmt.Printf("共 %d 个节点；默认：%s\n", len(st.Nodes), menuNodeLabel(st, st.DefaultNodeID))
+		fmt.Printf("共 %d 个节点；默认：%s\n", len(st.Nodes), menuNodeLabel(st, firstNonEmpty(st.DefaultNodeID, st.firstNodeID())))
 		if len(st.Nodes) == 0 {
 			fmt.Println("请选择 3 添加节点，或返回主菜单进入订阅管理。")
 		}
@@ -96,14 +97,37 @@ func menuResolveNode(st *Store, selector string) (string, error) {
 	return id, nil
 }
 
-func menuShortNodeID(st *Store, id string) string {
-	for size := min(8, len(id)); size < len(id); size++ {
-		resolved, err := menuResolveNode(st, id[:size])
-		if err == nil && resolved == id {
-			return id[:size]
+// In lexical order, checking the two neighbors suffices to find a unique
+// prefix. Avoid re-scanning the entire Store for every row of a menu.
+func menuShortNodeIDs(st *Store) map[string]string {
+	ids := make([]string, len(st.Nodes))
+	for i, node := range st.Nodes {
+		ids[i] = node.ID
+	}
+	slices.Sort(ids)
+	short := make(map[string]string, len(ids))
+	for i, id := range ids {
+		short[id] = id
+		for size := 8; size < len(id); size++ {
+			prefix := id[:size]
+			if i > 0 && strings.HasPrefix(ids[i-1], prefix) || i+1 < len(ids) && strings.HasPrefix(ids[i+1], prefix) {
+				continue
+			}
+			// The selector gives valid list numbers precedence over prefixes.
+			if prefix[0] >= '0' && prefix[0] <= '9' {
+				if n, err := strconv.Atoi(prefix); err == nil && n > 0 && n <= len(ids) {
+					continue
+				}
+			}
+			short[id] = prefix
+			break
 		}
 	}
-	return id
+	return short
+}
+
+func menuShortNodeID(st *Store, id string) string {
+	return menuShortNodeIDs(st)[id]
 }
 
 func printMenuNodes(st *Store) {
@@ -112,12 +136,13 @@ func printMenuNodes(st *Store) {
 		return
 	}
 	labels := nodeUsage(st)
+	short := menuShortNodeIDs(st)
 	for i, n := range st.Nodes {
 		usage := labels[n.ID]
 		if len(usage) == 0 {
 			usage = append(usage, "备用")
 		}
-		fmt.Printf("%d. %s [%s] ID:%s；%s\n", i+1, sanitizeDisplayText(n.Name, 100), n.Protocol, menuShortNodeID(st, n.ID), strings.Join(usage, "、"))
+		fmt.Printf("%d. %s [%s] ID:%s；%s\n", i+1, sanitizeDisplayText(n.Name, 100), n.Protocol, short[n.ID], strings.Join(usage, "、"))
 	}
 }
 
@@ -296,7 +321,7 @@ func (a *App) menuAddNode(st *Store) error {
 		return err
 	}
 	preview := cloneStore(st)
-	id, err := a.addPreparedNodeIndexed(preview, prepared, name, "", nil)
+	id, err := a.addPreparedNode(preview, prepared, name, "")
 	if err != nil {
 		return err
 	}
@@ -406,13 +431,13 @@ func (a *App) menuAutoNode(st *Store) error {
 		return err
 	}
 	fmt.Println("正在通过各节点请求 HTTPS，检查代理连通性并测量请求延迟。")
-	results, err := a.runSpeedTests(st.Nodes, scope)
+	results, err := a.runSpeedTests(st, scope)
 	printSpeedResults(st.Nodes, results)
 	if err != nil {
 		return err
 	}
 	preview := cloneStore(st)
-	id := fastestNodeID(mergeSpeedResults(preview, st.Nodes, results))
+	id := fastestNodeForScope(st, scope, mergeSpeedResults(preview, st.Nodes, results))
 	if id == "" {
 		return fmt.Errorf("没有通过代理请求测试的节点")
 	}

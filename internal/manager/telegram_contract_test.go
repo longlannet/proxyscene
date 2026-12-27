@@ -212,60 +212,52 @@ func TestHermesRuntimeRejectsAlternateNativeRoot(t *testing.T) {
 
 func TestHermesMultiplexRecoveryPreservesOwnershipAndArtifacts(t *testing.T) {
 	for _, phase := range []string{telegramPhaseActive, telegramPhasePrepared, telegramPhaseRestoring} {
-		for _, operation := range []string{"apply", "restore"} {
-			t.Run(phase+"_"+operation, func(t *testing.T) {
-				h := newTelegramJournalTestHarness(t)
-				target := h.target()
-				if _, err := h.app.applyTelegram(newStore(), []systemdTargetName{target}); err != nil {
-					t.Fatal(err)
-				}
-				journal := h.journal(t)
-				key := canonicalTelegramTargetName(target)
-				journal.Targets[key].Phase = phase
-				if phase == telegramPhasePrepared {
-					journal.Targets[key].PendingManagedContent = journal.Targets[key].ManagedContent
-				}
-				if err := h.app.saveTelegramProxyJournal(journal); err != nil {
-					t.Fatal(err)
-				}
-				before, err := os.ReadFile(h.systemPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				journalBefore, err := os.ReadFile(h.app.telegramProxyJournalPath())
-				if err != nil {
-					t.Fatal(err)
-				}
-				root := filepath.Join(h.dir, ".hermes")
-				if err := os.MkdirAll(filepath.Join(root, "profiles", "blue"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				telegramValidateHermesTarget = func(systemdTargetName, *persistedUserIdentity, string) error {
-					return validateHermesSingleProfile(h.identity.Name, &persistedUserIdentity{UID: h.identity.UID, GID: h.identity.GID, Home: h.identity.Home}, root, root)
-				}
-				serviceCalls := 0
-				systemctlRun = func(string, ...string) error { serviceCalls++; return nil }
-				if operation == "apply" {
-					_, err = h.app.applyTelegram(newStore(), []systemdTargetName{target})
-				} else {
-					err = h.app.restoreTelegram(newStore())
-				}
-				if err == nil || !strings.Contains(err.Error(), "multiplex") {
-					t.Fatalf("recovery accepted multiplex: %v", err)
-				}
-				after, err := os.ReadFile(h.systemPath)
-				if err != nil || !bytes.Equal(before, after) {
-					t.Fatalf("rejected recovery changed artifact: %v", err)
-				}
-				journalAfter, err := os.ReadFile(h.app.telegramProxyJournalPath())
-				if err != nil || !bytes.Equal(journalBefore, journalAfter) {
-					t.Fatalf("rejected recovery changed ownership: %v", err)
-				}
-				if serviceCalls != 0 {
-					t.Fatalf("rejected recovery touched service manager %d times", serviceCalls)
-				}
-			})
-		}
+		t.Run(phase, func(t *testing.T) {
+			h := newTelegramJournalTestHarness(t)
+			target := h.target()
+			h.seedLegacyHermes(t, h.app, target)
+			journal := h.journal(t)
+			key := canonicalTelegramTargetName(target)
+			journal.Targets[key].Phase = phase
+			if phase == telegramPhasePrepared {
+				journal.Targets[key].PendingManagedContent = journal.Targets[key].ManagedContent
+			}
+			if err := h.app.saveTelegramProxyJournal(journal); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(h.systemPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			journalBefore, err := os.ReadFile(h.app.telegramProxyJournalPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(h.dir, ".hermes")
+			if err := os.MkdirAll(filepath.Join(root, "profiles", "blue"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			telegramValidateHermesTarget = func(systemdTargetName, *persistedUserIdentity, string) error {
+				return validateHermesSingleProfile(h.identity.Name, &persistedUserIdentity{UID: h.identity.UID, GID: h.identity.GID, Home: h.identity.Home}, root, root)
+			}
+			serviceCalls := 0
+			systemctlRun = func(string, ...string) error { serviceCalls++; return nil }
+			err = h.app.restoreTelegram(newStore())
+			if err == nil || !strings.Contains(err.Error(), "multiplex") {
+				t.Fatalf("recovery accepted multiplex: %v", err)
+			}
+			after, err := os.ReadFile(h.systemPath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("rejected recovery changed artifact: %v", err)
+			}
+			journalAfter, err := os.ReadFile(h.app.telegramProxyJournalPath())
+			if err != nil || !bytes.Equal(journalBefore, journalAfter) {
+				t.Fatalf("rejected recovery changed ownership: %v", err)
+			}
+			if serviceCalls != 0 {
+				t.Fatalf("rejected recovery touched service manager %d times", serviceCalls)
+			}
+		})
 	}
 }
 
@@ -316,7 +308,7 @@ func TestOpenClawJournalTrustPrecedesGenerationAndConfigWrite(t *testing.T) {
 	h := newOpenClawTestHarness(t, `{}`)
 	target := h.target("openclaw-trust.service")
 	const proxy = "http://127.0.0.1:7892"
-	h.applyAndCommit(t, target, proxy)
+	h.seedOwned(t, target, proxy)
 	original := h.journal(t)
 	forged := readOpenClawJournalCopy(t, h.app.openClawJournalPath())
 	forged.Generation++
@@ -333,7 +325,7 @@ func TestOpenClawJournalTrustPrecedesGenerationAndConfigWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := h.config(t)
-	if _, _, err := h.app.applyOpenClawTelegramProxy(target, "http://127.0.0.1:8892"); err == nil {
+	if _, err := h.app.planTelegramRelease(newStore()); err == nil {
 		t.Fatal("both untrusted journals accepted")
 	}
 	if !bytes.Equal(before, h.config(t)) {

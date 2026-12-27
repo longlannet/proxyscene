@@ -36,9 +36,15 @@ func (p nodeProbePlan) label() string {
 	return strings.Join(labels, "、")
 }
 
-func nodeProbeScenes(scope string) ([]Scene, error) {
+func nodeProbeScenes(st *Store, scope string) ([]Scene, error) {
 	switch scope = normalizeScope(scope); scope {
-	case "", "default", "global":
+	case "", "default":
+		if scenes := defaultProxyScenes(st); len(scenes) != 0 {
+			return scenes, nil
+		}
+		fmt.Println("当前没有开启且跟随默认节点的代理场景，执行基础连通性检测。")
+		fallthrough
+	case "global":
 		return []Scene{SceneGlobal}, nil
 	case "dev", "telegram":
 		return []Scene{Scene(scope)}, nil
@@ -90,8 +96,8 @@ func (c Config) nodeProbePlan(scenes []Scene) (nodeProbePlan, error) {
 	return plan, nil
 }
 
-func (a *App) runSpeedTests(nodes []Node, scope string) ([]SpeedResult, error) {
-	scenes, err := nodeProbeScenes(scope)
+func (a *App) runSpeedTests(st *Store, scope string) ([]SpeedResult, error) {
+	scenes, err := nodeProbeScenes(st, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +113,7 @@ func (a *App) runSpeedTests(nodes []Node, scope string) ([]SpeedResult, error) {
 	defer stop()
 	ctx, cancel := context.WithTimeout(signalCtx, nodeProbeBatchTimeout)
 	defer cancel()
-	return a.probeNodes(ctx, nodes, plan)
+	return a.probeNodes(ctx, st.Nodes, plan)
 }
 
 // An unattended check supplies its own cancellation and time budget. It must

@@ -46,6 +46,22 @@ func writeSubscriptionList(w io.Writer, st *Store) {
 	}
 }
 
+// Check command syntax before taking ownership locks or reading a replacement URL.
+func validSubscriptionSelector(selector string) bool {
+	if index, err := strconv.Atoi(selector); err == nil {
+		return index > 0 && index <= maxSubscriptions
+	}
+	if len(selector) < 16 || len(selector) > 68 || !strings.HasPrefix(selector, "sub-") {
+		return false
+	}
+	for _, c := range selector[4:] {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
 func selectSubscriptionURLs(st *Store, selector string) ([]string, error) {
 	if len(st.Subscriptions) == 0 {
 		return nil, fmt.Errorf("没有已保存的订阅，请先导入")
@@ -53,17 +69,14 @@ func selectSubscriptionURLs(st *Store, selector string) ([]string, error) {
 	if selector == "--all" {
 		return slices.Clone(st.Subscriptions), nil
 	}
-	if index, err := strconv.Atoi(selector); err == nil && index > 0 && index <= len(st.Subscriptions) {
-		return []string{st.Subscriptions[index-1]}, nil
-	}
-	// Only opaque IDs or numeric indices are accepted, never secret URLs.
-	if len(selector) < 16 || len(selector) > 68 || !strings.HasPrefix(selector, "sub-") {
+	if !validSubscriptionSelector(selector) {
 		return nil, fmt.Errorf("请提供订阅序号、列表中的订阅 ID 或 --all")
 	}
-	for _, c := range selector[4:] {
-		if !strings.ContainsRune("0123456789abcdef", c) {
-			return nil, fmt.Errorf("订阅 ID 格式无效")
+	if index, err := strconv.Atoi(selector); err == nil {
+		if index > len(st.Subscriptions) {
+			return nil, fmt.Errorf("订阅序号超出范围")
 		}
+		return []string{st.Subscriptions[index-1]}, nil
 	}
 	var matches []string
 	for _, raw := range st.Subscriptions {
@@ -89,17 +102,22 @@ func (a *App) subscriptionCommand(args []string) error {
 		writeSubscriptionList(os.Stdout, st)
 		return nil
 	}
-	if len(args) == 2 && args[0] == "update" {
-		return a.updateSubscriptions(args[1])
-	}
-	if len(args) == 3 && args[0] == "replace" && args[2] == "--stdin" {
-		return a.replaceSubscription(args[1])
-	}
-	if len(args) == 2 && args[0] == "remove" {
-		return a.removeSubscription(args[1])
-	}
-	if len(args) >= 3 && args[0] == "adopt" {
-		return a.adoptSubscriptionNodes(args[1], args[2:])
+	if len(args) >= 2 && (validSubscriptionSelector(args[1]) || args[0] == "update" && args[1] == "--all") {
+		switch {
+		case args[0] == "update" && len(args) == 2:
+			return a.updateSubscriptions(args[1])
+		case args[0] == "replace" && len(args) == 3 && args[2] == "--stdin":
+			return a.replaceSubscription(args[1])
+		case args[0] == "remove" && len(args) == 2:
+			return a.removeSubscription(args[1])
+		case args[0] == "adopt" && len(args) >= 3:
+			for _, id := range args[2:] {
+				if !validNodeCommandID(id) {
+					return fmt.Errorf("请提供有效的节点 ID")
+				}
+			}
+			return a.adoptSubscriptionNodes(args[1], args[2:])
+		}
 	}
 	return fmt.Errorf("用法：subscription list | subscription update <序号或ID> | subscription update --all | subscription replace <序号或ID> --stdin | subscription remove <序号或ID> | subscription adopt <序号或ID> <节点ID...>")
 }
@@ -116,7 +134,7 @@ func (a *App) subscriptionMenu() error {
 		} else {
 			writeSubscriptionList(os.Stdout, st)
 		}
-		fmt.Println("1. 添加/导入订阅\n2. 更新单个订阅\n3. 更新全部订阅\n4. 关联旧节点到订阅\n0. 返回")
+		fmt.Println("1. 添加/导入订阅\n2. 更新单个订阅\n3. 更新全部订阅\n4. 更换链接、取消订阅或关联节点\n0. 返回")
 		choice, err := menuInput("请输入选项 [0-4，q 返回]: ")
 		if errors.Is(err, errMenuCancelled) || choice == "0" {
 			return nil
@@ -152,7 +170,7 @@ func (a *App) subscriptionMenu() error {
 				err = a.updateSubscriptions("--all")
 			}
 		case "4":
-			err = a.adoptSubscriptionNodesMenu()
+			err = a.subscriptionSourceMenu(st)
 		default:
 			fmt.Println("无效选项，请输入 0-4")
 			continue
@@ -274,198 +292,6 @@ func validateSubscriptionRefresh(prepared preparedSubscription) error {
 	return nil
 }
 
-type subscriptionChanges struct {
-	Added, Existing, Removed, Invalid, Unmanaged, Reselected int
-}
-
-// Reconcile all sources together so a node moving between subscriptions keeps
-// its identity. Build the final set before applying the global capacity limit.
-func reconcileSubscriptions(st *Store, prepared []preparedSubscription) (subscriptionChanges, error) {
-	var changes subscriptionChanges
-	subscriptions := slices.Clone(st.Subscriptions)
-	refreshing := make(map[string]bool, len(prepared))
-	desired := make(map[string]preparedNode)
-	sources := make(map[string][]string)
-	var order []string
-	for _, sub := range prepared {
-		if len(sub.Nodes) == 0 {
-			return changes, fmt.Errorf("订阅中没有可导入节点")
-		}
-		if slices.Contains(st.Subscriptions, sub.URL) {
-			if err := validateSubscriptionRefresh(sub); err != nil {
-				return changes, err
-			}
-		} else {
-			if len(subscriptions) >= maxSubscriptions {
-				return changes, fmt.Errorf("订阅记录数已达到上限 %d", maxSubscriptions)
-			}
-			subscriptions = append(subscriptions, sub.URL)
-		}
-		id := subscriptionID(sub.URL)
-		if refreshing[id] {
-			return changes, fmt.Errorf("本次更新含重复订阅")
-		}
-		refreshing[id] = true
-		changes.Invalid += sub.Invalid
-		for _, node := range sub.Nodes {
-			if node.Parsed == nil || node.RawURL == "" {
-				return changes, fmt.Errorf("订阅节点解析结果无效")
-			}
-			key := subscriptionNodeIdentity(node.RawURL)
-			if _, found := desired[key]; !found {
-				desired[key] = node
-				order = append(order, key)
-			}
-			if !slices.Contains(sources[key], id) {
-				sources[key] = append(sources[key], id)
-			}
-		}
-	}
-	selected := map[string]bool{st.DefaultNodeID: true}
-	for _, id := range st.SceneNodes {
-		selected[id] = true
-	}
-	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
-		selected[st.selectedNodeID(scene)] = true
-	}
-	keys := make([]string, len(st.Nodes))
-	keepers := make(map[string]int, len(st.Nodes))
-	for i, node := range st.Nodes {
-		key := subscriptionNodeIdentity(node.RawURL)
-		keys[i] = key
-		if previous, found := keepers[key]; !found || subscriptionNodePriority(node, selected) > subscriptionNodePriority(st.Nodes[previous], selected) {
-			keepers[key] = i
-		}
-	}
-	// A manual node or an unrefreshed source can require an equivalent copy
-	// to survive. If it already owns the incoming URL, reuse it so refreshing
-	// another copy cannot create two stored nodes with the exact same URL.
-	for i, node := range st.Nodes {
-		fresh, found := desired[keys[i]]
-		if !found || node.RawURL != fresh.RawURL {
-			continue
-		}
-		mustKeep := !node.SubscriptionManaged
-		for _, source := range node.SubscriptionIDs {
-			mustKeep = mustKeep || !refreshing[source]
-		}
-		if mustKeep {
-			keepers[keys[i]] = i
-		}
-	}
-	nodes := make([]Node, 0, len(st.Nodes))
-	ids := make(map[string]bool, len(st.Nodes))
-	current := make(map[string]string, len(desired))
-	var removed []string
-	now := time.Now()
-	for i, node := range st.Nodes {
-		key := keys[i]
-		ids[node.ID] = true
-		memberships := make([]string, 0, len(node.SubscriptionIDs))
-		for _, id := range node.SubscriptionIDs {
-			if !refreshing[id] {
-				memberships = append(memberships, id)
-			}
-		}
-		if keepers[key] == i {
-			memberships = append(memberships, sources[key]...)
-		}
-		slices.Sort(memberships)
-		node.SubscriptionIDs = memberships
-		if node.SubscriptionManaged && len(memberships) == 0 {
-			removed = append(removed, node.ID)
-			changes.Removed++
-			continue
-		}
-		if !node.SubscriptionManaged {
-			changes.Unmanaged++
-		}
-		if current[key] == "" || keepers[key] == i {
-			current[key] = node.ID
-		}
-		if fresh, found := desired[key]; found && keepers[key] == i {
-			if node.SubscriptionManaged && node.RawURL != fresh.RawURL {
-				old, err := prepareNode(node.RawURL)
-				if err == nil && node.Name == subscriptionNodeName(old) {
-					node.Name = subscriptionNodeName(fresh)
-				}
-				node.RawURL = fresh.RawURL
-				node.UpdatedAt = now
-			}
-			changes.Existing++
-		}
-		nodes = append(nodes, node)
-	}
-	for _, key := range order {
-		if _, found := keepers[key]; found {
-			continue
-		}
-		prepared := desired[key]
-		id := newNodeID()
-		for ids[id] {
-			id = newNodeID()
-		}
-		ids[id] = true
-		memberships := sources[key]
-		slices.Sort(memberships)
-		nodes = append(nodes, Node{ID: id, Name: subscriptionNodeName(prepared), Protocol: prepared.Parsed.Protocol, RawURL: prepared.RawURL,
-			CreatedAt: now, UpdatedAt: now, SubscriptionIDs: memberships, SubscriptionManaged: true})
-		current[key] = id
-		changes.Added++
-	}
-	if len(nodes) > maxTotalNodes {
-		return subscriptionChanges{}, fmt.Errorf("更新后节点总数超过上限 %d，本次更新未提交", maxTotalNodes)
-	}
-	// Replace selections along with the source snapshot. Prefer an equivalent
-	// survivor, then the first current node from the withdrawn node's source.
-	// Nodes retained by older versions may have already lost their source IDs.
-	firstBySource := make(map[string]string, len(prepared))
-	for _, sub := range prepared {
-		firstBySource[subscriptionID(sub.URL)] = current[subscriptionNodeIdentity(sub.Nodes[0].RawURL)]
-	}
-	replacements := make(map[string]string, len(removed))
-	for _, id := range removed {
-		old := st.findNode(id)
-		replacement := current[subscriptionNodeIdentity(old.RawURL)]
-		if replacement == "" {
-			for _, source := range subscriptions {
-				sourceID := subscriptionID(source)
-				if slices.Contains(old.SubscriptionIDs, sourceID) && firstBySource[sourceID] != "" {
-					replacement = firstBySource[sourceID]
-					break
-				}
-			}
-		}
-		if replacement == "" && len(order) > 0 {
-			replacement = current[order[0]]
-		}
-		replacements[id] = replacement
-		if selected[id] {
-			changes.Reselected++
-		}
-	}
-	defaultID := st.DefaultNodeID
-	if st.findNode(defaultID) == nil {
-		defaultID = st.firstNodeID()
-	}
-	if replacement, removed := replacements[defaultID]; removed {
-		st.DefaultNodeID = replacement
-	} else if len(st.Nodes) == 0 && len(nodes) > 0 {
-		st.DefaultNodeID = nodes[0].ID
-	}
-	for scene, id := range st.SceneNodes {
-		if replacement, removed := replacements[id]; removed {
-			st.SceneNodes[scene] = replacement
-		}
-	}
-	st.Nodes = nodes
-	st.Subscriptions = subscriptions
-	for _, id := range removed {
-		delete(st.SpeedResults, id)
-	}
-	return changes, nil
-}
-
 func subscriptionNodeName(node preparedNode) string {
 	if node.Parsed.Name != "" {
 		return node.Parsed.Name
@@ -481,6 +307,15 @@ func (a *App) commitStagedSubscriptions(st, staged *Store, prepared []preparedSu
 	changes, err := reconcileSubscriptions(staged, prepared)
 	if err != nil {
 		return err
+	}
+	unchanged, err := a.subscriptionSnapshotCurrent(st, staged)
+	if err != nil {
+		return err
+	}
+	if unchanged {
+		fmt.Println("订阅节点和顺序无变化，已保留当前状态。")
+		changes.printSummary(prepared)
+		return nil
 	}
 	mode := storeRuntimeSyncNone
 	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
@@ -509,17 +344,28 @@ func (a *App) commitStagedSubscriptions(st, staged *Store, prepared []preparedSu
 	if err != nil {
 		return err
 	}
+	changes.printSummary(prepared)
+	return nil
+}
+
+func (changes subscriptionChanges) printSummary(prepared []preparedSubscription) {
 	fmt.Printf("订阅同步完成：新增 %d 个，已有 %d 个，移除 %d 个，跳过无效 %d 个\n", changes.Added, changes.Existing, changes.Removed, changes.Invalid)
 	for _, sub := range prepared {
+		id := subscriptionID(sub.URL)
 		if sub.Invalid > 0 || sub.Incomplete || sub.Format != "" {
-			fmt.Printf("订阅 %s：%s\n", subscriptionID(sub.URL)[:16], sub.diagnosticSummary())
+			fmt.Printf("订阅 %s：%s\n", id[:16], sub.diagnosticSummary())
+		}
+		if info := changes.Info[id]; len(info) > 0 {
+			fmt.Printf("订阅 %s 套餐信息 %d 条（不计入节点）：%s\n", id[:16], len(info), strings.Join(info[:min(3, len(info))], "、"))
 		}
 	}
+	if changes.RemovedCustomNames > 0 {
+		fmt.Printf("移除的节点中有 %d 个自定义备注无法匹配新列表，未转给其他节点。\n", changes.RemovedCustomNames)
+	}
 	if changes.Unmanaged > 0 {
-		fmt.Printf("当前有 %d 个手动/旧版节点不受订阅自动清理；确认属于订阅的旧节点可在订阅管理中选择“关联旧节点到订阅”\n", changes.Unmanaged)
+		fmt.Printf("保留 %d 个未托管节点。需要交给订阅管理时，可在订阅菜单选 4 → 3 关联节点。\n", changes.Unmanaged)
 	}
 	if changes.Reselected > 0 {
 		fmt.Printf("已替换 %d 个失效的选中节点：优先使用等价节点，否则使用原订阅当前列表的首个节点\n", changes.Reselected)
 	}
-	return nil
 }

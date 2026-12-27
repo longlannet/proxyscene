@@ -44,13 +44,17 @@ func (a *App) failoverCommand(args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("用法：proxyscene failover on|off|status|check")
 	}
-	if args[0] == "check" {
+	switch args[0] {
+	case "check":
 		// A manual check has the same targets as the timer. A URL for
 		// interactive speed tests must not decide an unattended switch.
 		cfg := a.cfg
 		cfg.TestURL, cfg.testURLExplicit = defaultTestURL, false
 		checker := NewApp(cfg)
 		return checker.failoverCheck(checker.probeNodesForScenes)
+	case "on", "off", "status":
+	default:
+		return fmt.Errorf("用法：proxyscene failover on|off|status|check")
 	}
 	return a.withFailoverLock(func() error {
 		switch args[0] {
@@ -74,9 +78,6 @@ func (a *App) failoverCommand(args []string) error {
 			if err := a.disableFailover(); err != nil {
 				return err
 			}
-		case "status":
-		default:
-			return fmt.Errorf("用法：proxyscene failover on|off|status|check")
 		}
 		return a.printFailoverStatus()
 	})

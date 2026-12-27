@@ -100,6 +100,8 @@ func TestSubscriptionSourceReplacePreservesOwnershipAndMetadata(t *testing.T) {
 	want.findNode(kept.ID).SubscriptionIDs = []string{subscriptionID(next)}
 	want.findNode(shared.ID).SubscriptionIDs = []string{subscriptionID(reconcileSourceA)}
 	want.findNode(manual.ID).SubscriptionIDs = []string{subscriptionID(next)}
+	// The retained source A precedes the replacement for B.
+	want.Nodes[1], want.Nodes[2] = want.Nodes[2], want.Nodes[1]
 	assertSubscriptionStoreUnchanged(t, a, want)
 }
 

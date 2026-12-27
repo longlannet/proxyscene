@@ -19,9 +19,7 @@ func TestTelegramReleaseUnsettledRestartDefersInnerArtifactRollback(t *testing.T
 			st.RuntimeConfig = h.app.cfg.runtimeConfig()
 			artifact := h.systemPath
 			if kind == "Hermes" {
-				if _, err := h.app.applyTelegram(st, []systemdTargetName{target}); err != nil {
-					t.Fatal(err)
-				}
+				h.seedLegacyHermes(t, h.app, target)
 			} else {
 				artifact = h.legacyPath
 				st.TelegramTargets = []string{key}
@@ -37,11 +35,11 @@ func TestTelegramReleaseUnsettledRestartDefersInnerArtifactRollback(t *testing.T
 				t.Fatal(err)
 			}
 			beforeTargets := h.journal(t).Targets
-			plan, err := h.app.planTelegramSelection(st, nil, false, nil)
+			plan, err := h.app.planTelegramRelease(st)
 			if err != nil {
 				t.Fatal(err)
 			}
-			snapshot, err := captureRuntimeTelegram(h.app, h.app, st, cloneStore(st), plan)
+			snapshot, err := captureRuntimeTelegram(h.app, st, plan)
 			if err != nil {
 				t.Fatal(err)
 			}

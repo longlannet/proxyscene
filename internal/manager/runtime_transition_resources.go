@@ -124,7 +124,7 @@ func captureRuntimeResources(beforeApp, candidateApp *App, before, candidate *St
 		case SceneDev:
 			snapshot.Dev, err = captureRuntimeDev(beforeApp, candidateApp, candidate.SceneEnabled[SceneDev])
 		case SceneTelegram:
-			snapshot.Telegram, err = captureRuntimeTelegram(beforeApp, candidateApp, before, candidate, plan)
+			snapshot.Telegram, err = captureRuntimeTelegram(beforeApp, before, plan)
 		default:
 			return nil, errors.New("运行事务资源场景无效")
 		}

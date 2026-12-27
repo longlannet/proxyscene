@@ -39,9 +39,7 @@ func TestOpenClawReloadTransactionRechecksAfterObservation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, target, plan, changed := setupOpenClawReloadFixture(t, `{"channels":{"telegram":{"botToken":"test"}}}`)
-			if _, _, err := h.app.applyOpenClawTelegramProxy(target, "http://127.0.0.1:7890"); err != nil {
-				t.Fatal(err)
-			}
+			h.seedRecovering(t, target, "http://127.0.0.1:7890")
 			*changed = true
 			edited := false
 			edit := func() {

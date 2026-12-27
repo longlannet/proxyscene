@@ -272,6 +272,9 @@ func TestNodeProbeConcurrency(t *testing.T) {
 				t.Fatalf("workers=%d err=%v", workers, err)
 			}
 			nodes := make([]Node, 9)
+			for i := range nodes {
+				nodes[i].RawURL = "trojan://secret@node-" + itoa(i) + ".example:443"
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			var active, peak atomic.Int32
@@ -324,6 +327,7 @@ func TestNodeProbeBudgetAndLatency(t *testing.T) {
 	nodes := make([]Node, 80)
 	for i := range nodes {
 		nodes[i].ID = itoa(i)
+		nodes[i].RawURL = "trojan://secret@node-" + itoa(i) + ".example:443"
 	}
 	var active, maximum, calls atomic.Int32
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)

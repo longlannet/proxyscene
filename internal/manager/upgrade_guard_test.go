@@ -2,7 +2,6 @@ package manager
 
 import (
 	"bytes"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,9 +52,6 @@ func TestRuntimeProbePrivacyAndPendingStatus(t *testing.T) {
 	if err := validateTestURL("https://bad%zz/?token=" + secret); err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatal("invalid URL echoed")
 	}
-	oldDiscover := telegramDiscoverTargetNames
-	t.Cleanup(func() { telegramDiscoverTargetNames = oldDiscover })
-	telegramDiscoverTargetNames = func() ([]string, error) { return nil, nil }
 	out, err := captureMainMenuTestOutput(t, f.app.status)
 	if err != nil || !strings.Contains(out, "proxyscene recover") || strings.Contains(out, secret) {
 		t.Fatalf("pending status warning missing or unsafe: %v", err)
@@ -101,29 +97,20 @@ func TestDevGitProxyValueStaysOutOfArgvAndErrors(t *testing.T) {
 	}
 }
 
-func TestOpenClawRefusesOversizeBeforeJournalOrWrite(t *testing.T) {
-	original := "{}" + strings.Repeat(" ", int(maxOpenClawConfigBytes)-2)
-	h := newOpenClawTestHarness(t, original)
-	target := h.target("openclaw-test.service")
-	h.beforeNextCAS = func() { t.Fatal("oversize result reached user file commit") }
-	if _, _, err := h.app.applyOpenClawTelegramProxy(target, h.app.cfg.HTTPAddr(SceneTelegram)); err == nil || !strings.Contains(err.Error(), "超过") {
-		t.Fatalf("oversize apply: %v", err)
-	}
-	if _, err := os.Stat(h.app.openClawJournalPath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("oversize apply left ownership")
-	}
-	if string(h.config(t)) != original {
-		t.Fatal("oversize apply changed file")
-	}
-	if err := validateOpenClawOutput([]byte(original)); err != nil {
+func TestOpenClawOutputBoundaries(t *testing.T) {
+	raw := make([]byte, maxOpenClawConfigBytes)
+	if err := validateOpenClawOutput(raw); err != nil {
 		t.Fatal("exact limit rejected")
+	}
+	if err := validateOpenClawOutput(append(raw, ' ')); err == nil {
+		t.Fatal("oversize output accepted")
 	}
 }
 
 func TestOpenClawRefusesOversizeRestoreBeforeChangingOwnership(t *testing.T) {
 	h := newOpenClawTestHarness(t, "{channels:{telegram:{proxy:'http://a-very-long-original-proxy.invalid:5678'}}}")
 	target := h.target("openclaw-test.service")
-	h.applyAndCommit(t, target, h.app.cfg.HTTPAddr(SceneTelegram))
+	h.seedOwned(t, target, h.app.cfg.HTTPAddr(SceneTelegram))
 	current := h.config(t)
 	current = append(current, bytes.Repeat([]byte(" "), int(maxOpenClawConfigBytes)-len(current))...)
 	if err := os.WriteFile(h.configPath, current, 0600); err != nil {

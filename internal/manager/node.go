@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -79,15 +78,11 @@ func decodeBase64URL(s string) ([]byte, error) {
 }
 
 func (a *App) addNode(st *Store, raw, name, scope string) (string, error) {
-	return a.addNodeIndexed(st, raw, name, scope, nil)
-}
-
-func (a *App) addNodeIndexed(st *Store, raw, name, scope string, urlIndex map[string]int) (string, error) {
 	prepared, err := prepareNode(raw)
 	if err != nil {
 		return "", err
 	}
-	return a.addPreparedNodeIndexed(st, prepared, name, scope, urlIndex)
+	return a.addPreparedNode(st, prepared, name, scope)
 }
 
 func prepareNode(raw string) (preparedNode, error) {
@@ -125,7 +120,7 @@ func prepareNodeLink(raw string, parse func(string) (*parsedNode, error)) (prepa
 	return preparedNode{RawURL: raw, Parsed: pn}, nil
 }
 
-func (a *App) addPreparedNodeIndexed(st *Store, prepared preparedNode, name, scope string, urlIndex map[string]int) (string, error) {
+func (a *App) addPreparedNode(st *Store, prepared preparedNode, name, scope string) (string, error) {
 	if prepared.Parsed == nil || prepared.RawURL == "" {
 		return "", fmt.Errorf("节点解析结果无效")
 	}
@@ -139,15 +134,7 @@ func (a *App) addPreparedNodeIndexed(st *Store, prepared preparedNode, name, sco
 	}
 	raw := prepared.RawURL
 	pn := prepared.Parsed
-	var old *Node
-	if urlIndex != nil {
-		if index, ok := urlIndex[raw]; ok && index >= 0 && index < len(st.Nodes) {
-			old = &st.Nodes[index]
-		}
-	} else {
-		old = st.findNodeByURL(raw)
-	}
-	if old != nil {
+	if old := st.findNodeByURL(raw); old != nil {
 		// Explicit node additions also protect a previously subscription-managed node.
 		old.SubscriptionManaged = false
 		if name != "" {
@@ -175,9 +162,6 @@ func (a *App) addPreparedNodeIndexed(st *Store, prepared preparedNode, name, sco
 		name = pn.Protocol + "-node"
 	}
 	st.Nodes = append(st.Nodes, Node{ID: id, Name: name, Protocol: pn.Protocol, RawURL: raw, CreatedAt: time.Now(), UpdatedAt: time.Now()})
-	if urlIndex != nil {
-		urlIndex[raw] = len(st.Nodes) - 1
-	}
 	// Legacy stores can implicitly follow the first node. Adding a backup
 	// must preserve that choice even if no explicit default ID was saved.
 	if len(st.Nodes) == 1 {
@@ -1230,11 +1214,22 @@ func wrapRollbackError(action string, err error) error {
 	return fmt.Errorf("%s失败：%w", action, err)
 }
 
+func validNodeCommandID(id string) bool {
+	return !strings.HasPrefix(id, "-") && safeStoreIdentifier(id)
+}
+
+func validNodeScope(scope string) bool {
+	return scope == "all" || scope == "default" || knownScene(Scene(scope))
+}
+
 func (a *App) nodeCommand(args []string) error {
 	if len(args) == 0 {
 		return a.nodeMenu()
 	}
 	if args[0] == "list" {
+		if len(args) != 1 {
+			return fmt.Errorf("用法：node list")
+		}
 		st, err := a.loadStore()
 		if err != nil {
 			return err
@@ -1264,7 +1259,7 @@ func (a *App) nodeCommand(args []string) error {
 				mode, scope = storeRuntimeSyncXray, "default"
 			}
 			return a.commitStoreMutation(st, func(candidate *Store) error {
-				_, err := a.addPreparedNodeIndexed(candidate, prepared, parsed.Name, scope, nil)
+				_, err := a.addPreparedNode(candidate, prepared, parsed.Name, scope)
 				return err
 			}, mode)
 		})
@@ -1279,10 +1274,13 @@ func (a *App) nodeCommand(args []string) error {
 		}
 		return a.importSubscriptionWithLock(sub)
 	case "test", "auto":
-		if len(args) > 2 {
+		scope := "default"
+		if len(args) > 1 {
+			scope = normalizeScope(args[1])
+		}
+		if len(args) > 2 || !validNodeScope(scope) {
 			return fmt.Errorf("用法：node %s [default|global|dev|telegram|all]", args[0])
 		}
-		scope := firstNonEmpty(normalizeScope(arg(args, 1)), "default")
 		if args[0] == "test" {
 			return a.speedTestWithLock(scope)
 		}
@@ -1299,32 +1297,46 @@ func (a *App) nodeCommand(args []string) error {
 			}
 			return a.commitNodeSelection(st, followDefaultNode(scope))
 		})
-	}
-	return a.withNodeChange(func(st *Store) error {
-		switch args[0] {
-		case "remove", "delete":
-			if len(args) != 2 {
-				return fmt.Errorf("用法：node %s <节点ID> 或 node %s --all", args[0], args[0])
-			}
+	case "remove", "delete":
+		if len(args) != 2 || args[1] != "--all" && !validNodeCommandID(args[1]) {
+			return fmt.Errorf("用法：node %s <节点ID> 或 node %s --all", args[0], args[0])
+		}
+		return a.withNodeChange(func(st *Store) error {
 			if args[1] == "--all" {
 				return a.removeAllNodes(st)
 			}
 			return a.removeNode(st, args[1])
-		case "rename":
-			return a.renameNode(st, arg(args, 1), arg(args, 2))
-		case "use":
-			if len(args) < 2 || len(args) > 3 {
-				return fmt.Errorf("用法：node use <节点ID> [default|global|dev|telegram|all]")
-			}
-			id := arg(args, 1)
-			scope := firstNonEmpty(arg(args, 2), "default")
-			return a.commitNodeSelection(st, func(candidate *Store) error {
-				return a.useNodeInStore(candidate, id, scope)
-			})
-		default:
-			return fmt.Errorf("未知节点命令：%s", args[0])
+		})
+	case "rename":
+		var name string
+		switch {
+		case len(args) == 3 && !strings.HasPrefix(args[2], "-"):
+			name = args[2]
+		case len(args) == 4 && args[2] == "--":
+			name = args[3]
 		}
-	})
+		if strings.TrimSpace(name) == "" || !validNodeCommandID(args[1]) {
+			return fmt.Errorf("用法：node rename <节点ID> [--] '新备注'")
+		}
+		return a.withNodeChange(func(st *Store) error {
+			return a.renameNode(st, args[1], name)
+		})
+	case "use":
+		scope := "default"
+		if len(args) > 2 {
+			scope = normalizeScope(args[2])
+		}
+		if len(args) < 2 || len(args) > 3 || !validNodeCommandID(args[1]) || !validNodeScope(scope) {
+			return fmt.Errorf("用法：node use <节点ID> [default|global|dev|telegram|all]")
+		}
+		return a.withNodeChange(func(st *Store) error {
+			return a.commitNodeSelection(st, func(candidate *Store) error {
+				return a.useNodeInStore(candidate, args[1], scope)
+			})
+		})
+	default:
+		return fmt.Errorf("未知节点命令")
+	}
 }
 
 func arg(args []string, i int) string {
@@ -1348,7 +1360,7 @@ type nodeSecretCommandArg struct {
 
 func parseNodeAddCommandArgs(args []string) (nodeAddCommandArgs, error) {
 	var parsed nodeAddCommandArgs
-	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		option := args[0]
 		args = args[1:]
 		if option == "--" {
@@ -1413,18 +1425,29 @@ func (a *App) listNodes(st *Store) error {
 	return nil
 }
 
+func sceneNodeSelection(st *Store, scene Scene) string {
+	selection := "跟随默认"
+	if st.SceneNodes[scene] != "" {
+		selection = "单独指定"
+	}
+	if !st.SceneEnabled[scene] {
+		selection += "，节点未使用"
+	}
+	return selection
+}
+
 func nodeUsage(st *Store) map[string][]string {
 	usage := make(map[string][]string)
-	if id := st.DefaultNodeID; id != "" {
+	if id := firstNonEmpty(st.DefaultNodeID, st.firstNodeID()); id != "" {
 		usage[id] = append(usage[id], "默认")
 	}
 	for _, scene := range []Scene{SceneGlobal, SceneDev, SceneTelegram} {
 		id := st.selectedNodeID(scene)
-		kind := "单独指定"
-		if st.SceneNodes[scene] == "" {
-			kind = "跟随默认"
+		mode := onOff(st.SceneEnabled[scene])
+		if scene == SceneTelegram {
+			mode = telegramMode(st)
 		}
-		usage[id] = append(usage[id], menuSceneName(scene)+"（"+kind+"）")
+		usage[id] = append(usage[id], menuSceneName(scene)+"（"+mode+"，"+sceneNodeSelection(st, scene)+"）")
 	}
 	for _, n := range st.Nodes {
 		if !n.SubscriptionManaged {
@@ -1628,14 +1651,6 @@ func containsString(values []string, want string) bool {
 	return false
 }
 
-func runSpeedTestsWith(nodes []Node, test func(Node) error) []SpeedResult {
-	return runNodeProbes(context.Background(), nodes, nodeProbeConcurrency, func(_ context.Context, n Node) (time.Duration, error) {
-		start := time.Now()
-		err := test(n)
-		return time.Since(start), err
-	})
-}
-
 func printSpeedResults(nodes []Node, results []SpeedResult) {
 	for i, node := range nodes {
 		if i >= len(results) {
@@ -1703,7 +1718,7 @@ func (a *App) speedTestWithLock(scope string) error {
 		return err
 	}
 	nodes := snapshot.Nodes
-	results, err := a.runSpeedTests(nodes, scope)
+	results, err := a.runSpeedTests(snapshot, scope)
 	printSpeedResults(nodes, results)
 	if err != nil {
 		return err
@@ -1750,6 +1765,20 @@ func fastestNodeID(results map[string]SpeedResult) string {
 	return fastest
 }
 
+// Aliases share an exact timing. Preserve the operator's selection on ties,
+// using the effective default for "all" before its pins are cleared.
+func fastestNodeForScope(st *Store, scope string, fresh map[string]SpeedResult) string {
+	fastest := fastestNodeID(fresh)
+	current := firstNonEmpty(st.DefaultNodeID, st.firstNodeID())
+	if scene := Scene(normalizeScope(scope)); knownScene(scene) {
+		current = st.selectedNodeID(scene)
+	}
+	if result := fresh[current]; result.Success && result.LatencyMS == fresh[fastest].LatencyMS {
+		return current
+	}
+	return fastest
+}
+
 func (a *App) autoSelectWithLock(scope string) error {
 	if err := requireRoot(); err != nil {
 		return err
@@ -1758,7 +1787,7 @@ func (a *App) autoSelectWithLock(scope string) error {
 	if err != nil {
 		return err
 	}
-	results, err := a.runSpeedTests(snapshot.Nodes, scope)
+	results, err := a.runSpeedTests(snapshot, scope)
 	printSpeedResults(snapshot.Nodes, results)
 	if err != nil {
 		return err
@@ -1774,7 +1803,7 @@ func (a *App) commitAutoSelection(snapshot *Store, scope string, results []Speed
 		}
 		return a.commitNodeSelection(st, func(candidate *Store) error {
 			fresh := mergeSpeedResults(candidate, snapshot.Nodes, results)
-			id := fastestNodeID(fresh)
+			id := fastestNodeForScope(candidate, scope, fresh)
 			if id == "" {
 				return fmt.Errorf("没有可用节点")
 			}

@@ -8,17 +8,12 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
-	"strings"
 )
 
-// Selection is an input to execution, never an inference from its success.
-// Only the planner can authorize releasing an existing ownership record.
+// The fixed listener owns no application files. Only an explicit release may
+// touch targets from an existing journal or a stored legacy record.
 type telegramPlan struct {
-	enabled        bool
-	selected       []plannedTelegramTarget
-	releases       []approvedTelegramRelease
-	protected      []plannedTelegramTarget
-	legacyHandoffs []systemdTargetName
+	releases       []plannedTelegramTarget
 	legacyReleases []systemdTargetName
 	observed       telegramPlanObservation
 }
@@ -31,8 +26,6 @@ type plannedTelegramTarget struct {
 	content  []byte
 	missing  bool
 }
-
-type approvedTelegramRelease = plannedTelegramTarget
 
 type telegramPlanUnit struct {
 	resolution telegramUnitResolution
@@ -62,7 +55,7 @@ func inspectTelegramPlanUnit(target systemdTargetName, identity *persistedUserId
 		unit.roots = userUnitSearchRootSpecsFor(identity.Home, strconv.Itoa(identity.UID))
 	} else {
 		for _, path := range systemUnitSearchRoots() {
-			unit.roots = append(unit.roots, unitSearchRoot{Path: path, Manage: true})
+			unit.roots = append(unit.roots, unitSearchRoot{Path: path})
 		}
 	}
 	paths := make([]string, 0, len(unit.roots))
@@ -86,19 +79,7 @@ func inspectTelegramPlanUnit(target systemdTargetName, identity *persistedUserId
 	}
 }
 
-func (a *App) planTelegram(st *Store, enabled bool) (*telegramPlan, error) {
-	var targets []systemdTargetName
-	var err error
-	if enabled {
-		targets, err = a.telegramTargets(st, false)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return a.planTelegramSelection(st, targets, enabled, nil)
-}
-
-func (a *App) planTelegramSelection(st *Store, targets []systemdTargetName, enabled bool, authorized map[string]bool) (*telegramPlan, error) {
+func (a *App) planTelegramRelease(st *Store) (*telegramPlan, error) {
 	hermes, err := a.loadTelegramProxyJournal()
 	if err != nil {
 		return nil, err
@@ -107,7 +88,7 @@ func (a *App) planTelegramSelection(st *Store, targets []systemdTargetName, enab
 	if err != nil {
 		return nil, err
 	}
-	plan := &telegramPlan{enabled: enabled, observed: telegramPlanObservation{hermes: hermes, openClaw: claw, runtime: a.cfg.runtimeConfig()}}
+	plan := &telegramPlan{observed: telegramPlanObservation{hermes: hermes, openClaw: claw, runtime: a.cfg.runtimeConfig()}}
 	if st != nil {
 		plan.observed.legacy = slices.Clone(st.TelegramTargets)
 		plan.observed.legacyRuntime = cloneStore(st).RuntimeConfig
@@ -132,263 +113,111 @@ func (a *App) planTelegramSelection(st *Store, targets []systemdTargetName, enab
 			owned[key] = target
 		}
 	}
-	selected := map[string]bool{}
-	for _, target := range targets {
-		key := canonicalTelegramTargetName(target)
-		if selected[key] {
-			continue
-		}
-		selected[key] = true
-		if authorized[key] {
-			continue
-		}
-		item, skip, err := a.inspectTelegramPlanTarget(target, plan.observed, false)
-		if err != nil {
-			return nil, err
-		}
-		if !skip {
-			plan.selected = append(plan.selected, item)
-		}
-	}
 	ownedKeys := make([]string, 0, len(owned))
 	for key := range owned {
 		ownedKeys = append(ownedKeys, key)
 	}
 	slices.Sort(ownedKeys)
 	for _, key := range ownedKeys {
-		target := owned[key]
-		if !enabled || authorized[key] {
-			item, _, err := a.inspectTelegramPlanTarget(target, plan.observed, true)
-			if err != nil {
-				return nil, err
-			}
-			plan.releases = append(plan.releases, item)
-		} else if !selected[key] {
-			item, _, err := a.inspectTelegramPlanTarget(target, plan.observed, false)
-			if err != nil {
-				return nil, err
-			}
-			plan.protected = append(plan.protected, item)
-		}
-	}
-	if enabled {
-		if err := warnSystemWideUserTelegramUnits(); err != nil {
+		item, err := a.inspectTelegramRelease(owned[key], plan.observed)
+		if err != nil {
 			return nil, err
 		}
-	}
-	if enabled && len(plan.selected) == 0 {
-		return nil, fmt.Errorf("没有可安全接管的 OpenClaw/Hermes systemd 目标服务")
-	}
-	// Shared OpenClaw config can be restored only when every recorded target is
-	// explicitly released; a missing or failed selection never grants that right.
-	releasing := map[string]bool{}
-	for _, item := range plan.releases {
-		releasing[canonicalTelegramTargetName(item.target)] = true
-	}
-	for _, entry := range claw.Users {
-		count := 0
-		for _, key := range entry.Targets {
-			if releasing[key] {
-				count++
-			}
-		}
-		if count != 0 && count != len(entry.Targets) {
-			return nil, fmt.Errorf("用户 %s 的共享 OpenClaw 配置未获得完整组退管授权", entry.User)
-		}
-		applying := map[string]bool{}
-		needsWholeGroup := entry.Phase != openClawPhaseActive || entry.ManagedValue != a.cfg.HTTPAddr(SceneTelegram)
-		for _, item := range plan.selected {
-			if item.openClaw && item.target.User == entry.User {
-				key := canonicalTelegramTargetName(item.target)
-				applying[key] = true
-				// Adding a target prepares the shared journal. A subsequent apply
-				// can replay every owner even if the proxy URL has not changed.
-				needsWholeGroup = needsWholeGroup || !containsString(entry.Targets, key)
-			}
-		}
-		if len(applying) != 0 && needsWholeGroup {
-			for _, key := range entry.Targets {
-				if !applying[key] {
-					return nil, fmt.Errorf("用户 %s 的共享 OpenClaw 配置变更必须同时选择全部已接管目标，缺少 %s", entry.User, key)
-				}
-			}
-		}
+		plan.releases = append(plan.releases, item)
 	}
 	for _, key := range plan.observed.legacy {
 		target, err := parseSystemdTargetName(key)
 		if err != nil {
 			return nil, err
 		}
-		if !enabled || authorized[canonicalTelegramTargetName(target)] {
-			if err := a.preflightLegacyTelegramTarget(st, target); err != nil {
-				return nil, err
-			}
-			plan.legacyReleases = append(plan.legacyReleases, target)
-		} else if selected[canonicalTelegramTargetName(target)] {
-			if err := a.preflightLegacyTelegramTarget(st, target); err != nil {
-				return nil, err
-			}
-			plan.legacyHandoffs = append(plan.legacyHandoffs, target)
+		if err := a.preflightLegacyTelegramTarget(st, target); err != nil {
+			return nil, err
 		}
+		plan.legacyReleases = append(plan.legacyReleases, target)
 	}
 	return plan, nil
 }
 
-func (a *App) inspectTelegramPlanTarget(target systemdTargetName, observed telegramPlanObservation, release bool) (plannedTelegramTarget, bool, error) {
+func (a *App) inspectTelegramRelease(target systemdTargetName, observed telegramPlanObservation) (plannedTelegramTarget, error) {
 	item := plannedTelegramTarget{target: target}
 	key := canonicalTelegramTargetName(target)
-	hermesEntry := observed.hermes.Targets[key]
-	clawEntry := observed.openClaw.Users[target.User]
-	clawOwned := target.UserMode && clawEntry != nil && containsString(clawEntry.Targets, key)
-	owned := hermesEntry != nil || clawOwned
-	if hermesEntry != nil && clawOwned {
-		return item, false, fmt.Errorf("目标 %s 的 ownership 类型冲突", key)
+	hermes := observed.hermes.Targets[key]
+	claw := observed.openClaw.Users[target.User]
+	item.openClaw = target.UserMode && claw != nil && containsString(claw.Targets, key)
+	// Exactly one journal must own each target.
+	if (hermes != nil) == item.openClaw {
+		return item, fmt.Errorf("目标 %s 的旧版接管记录冲突或缺失", key)
 	}
-	if target.UserMode {
-		var err error
-		switch {
-		case hermesEntry != nil:
-			item.identity = hermesEntry.Identity
-			err = verifyTelegramUserIdentity(target, item.identity)
-		case clawOwned:
-			item.identity = clawEntry.Identity
-			err = verifyOpenClawUserIdentity(target.User, item.identity)
-		default:
-			lookup := telegramLookupUserIdentity
-			if strings.HasPrefix(target.Service, "openclaw") {
-				lookup = openClawLookupUserIdentity
-			}
-			item.identity, err = capturePersistedUserIdentity(target.User, lookup)
+	if item.openClaw {
+		item.identity = claw.Identity
+		if err := verifyOpenClawUserIdentity(target.User, item.identity); err != nil {
+			return item, fmt.Errorf("目标 %s 身份预检失败：%w", key, err)
 		}
-		if err != nil {
-			return item, false, fmt.Errorf("目标 %s 身份预检失败：%w", key, err)
+	} else {
+		item.identity = hermes.Identity
+		if err := verifyTelegramUserIdentity(target, item.identity); err != nil {
+			return item, fmt.Errorf("目标 %s 身份预检失败：%w", key, err)
 		}
 	}
 	unit, err := telegramInspectPlanUnit(target, item.identity)
 	if err != nil {
-		return item, false, err
+		return item, err
 	}
 	item.unit = unit
 	if unit.resolution.State != telegramUnitResolved {
-		if !owned && !release {
-			return item, true, nil
-		}
-		if !release {
-			return item, false, fmt.Errorf("已接管目标 %s 的有效 unit 不可用，保留 ownership", key)
-		}
 		if err := validateTelegramAbsentRelease(target, item.identity); err != nil {
-			return item, false, err
+			return item, err
 		}
-		item.openClaw = clawOwned
+	} else if item.openClaw {
+		if unit.kind != telegramUnitOpenClaw {
+			return item, fmt.Errorf("目标 %s 不再是可验证的 OpenClaw 网关", key)
+		}
+		if err := openClawValidateTargetRuntime(target, item.identity); err != nil {
+			return item, err
+		}
 	} else {
-		item.openClaw = unit.kind == telegramUnitOpenClaw
-		if hermesEntry != nil && item.openClaw {
-			return item, false, fmt.Errorf("目标 %s 当前识别为 OpenClaw，但仍由 Hermes ownership journal 持有", key)
+		if unit.kind != telegramUnitHermes {
+			return item, fmt.Errorf("目标 %s 不再是可验证的 Hermes 网关", key)
 		}
-		if clawOwned && unit.kind == telegramUnitHermes {
-			return item, false, fmt.Errorf("目标 %s 当前识别为 Hermes，但仍由 OpenClaw ownership journal 持有", key)
-		}
-		if unit.kind == telegramUnitOther {
-			if owned {
-				return item, false, fmt.Errorf("已接管目标 %s 不再是可验证的网关", key)
-			}
-			return item, true, nil
+		if err := telegramValidateHermesReleaseTarget(target, item.identity, ""); err != nil {
+			return item, err
 		}
 	}
-	if item.openClaw {
-		if !target.UserMode || (!release && !a.cfg.ManageOpenClawConfig && !owned) {
-			return item, true, nil
-		}
-		if !release && !a.cfg.ManageOpenClawConfig {
-			return item, false, fmt.Errorf("目标 %s 仍有 OpenClaw ownership，但没有明确退管授权", key)
-		}
-		if unit.resolution.State == telegramUnitResolved {
-			if err := openClawValidateTargetRuntime(target, item.identity); err != nil {
-				return item, false, err
-			}
-		}
-		if !release && clawEntry != nil && clawEntry.Phase == openClawPhaseRestoring {
-			return item, false, fmt.Errorf("用户 %s 的 OpenClaw ownership 正在退管，须先完成恢复", target.User)
-		}
-		path, err := a.openClawConfigPath(target.User, item.identity)
-		if err != nil {
-			return item, false, err
-		}
-		item.content, err = readOpenClawUserConfig(target.User, item.identity, path)
-		if errors.Is(err, os.ErrNotExist) && !owned {
-			return item, true, nil
-		}
-		if err != nil {
-			return item, false, err
-		}
-		if err := rejectOpenClawRuntimeConfigSelectors(item.content); err != nil {
-			return item, false, err
-		}
-		if err := rejectOpenClawAccountProxyOverrides(item.content); err != nil {
-			return item, false, err
-		}
-		current, present, _, _, err := openClawTelegramProxyState(item.content)
-		if err != nil {
-			return item, false, err
-		}
-		if owned && !release {
-			acceptable := proxyStateMatchesString(current, present, clawEntry.ManagedValue)
-			if clawEntry.Phase == openClawPhasePrepared {
-				acceptable = acceptable || proxyStateMatchesString(current, present, clawEntry.PendingManagedValue)
-			}
-			if clawEntry.Phase != openClawPhaseActive {
-				acceptable = acceptable || proxyStatesEqual(current, present, clawEntry.OriginalValue, clawEntry.OriginalPresent)
-			}
-			if !acceptable {
-				return item, false, fmt.Errorf("目标 %s 的 OpenClaw 配置已发生并发修改", key)
-			}
-		}
-		if !release {
-			_, _, err = replaceOpenClawTelegramProxy(item.content, a.cfg.HTTPAddr(SceneTelegram), true)
-		} else if clawOwned && (proxyStateMatchesString(current, present, clawEntry.ManagedValue) ||
-			(clawEntry.Phase == openClawPhasePrepared && proxyStateMatchesString(current, present, clawEntry.PendingManagedValue))) {
-			_, _, err = clawEntry.restoredConfig(item.content)
-		}
-		if err != nil {
-			return item, false, err
-		}
-	} else {
-		if unit.resolution.State == telegramUnitResolved {
-			validate := telegramValidateHermesTarget
-			if release {
-				validate = telegramValidateHermesReleaseTarget
-			}
-			if err := validate(target, item.identity, ""); err != nil {
-				return item, false, err
-			}
-		}
-		if !release && hermesEntry != nil && hermesEntry.Phase == telegramPhaseRestoring {
-			return item, false, fmt.Errorf("目标 %s 的 Telegram ownership 正在退管，须先完成恢复", key)
-		}
+	if !item.openClaw {
 		path, err := a.telegramManagedArtifactPath(target, item.identity)
 		if err != nil {
-			return item, false, err
+			return item, err
 		}
 		item.content, err = readTelegramManagedArtifact(target, item.identity, path, maxTelegramManagedContentBytes)
 		item.missing = errors.Is(err, os.ErrNotExist)
-		if err != nil && !item.missing {
-			return item, false, err
+		if item.missing {
+			return item, nil
 		}
-		if !owned && !item.missing {
-			return item, false, fmt.Errorf("目标 %s 的 drop-in 已存在但没有 ownership", key)
-		}
-		if owned && !item.missing && !telegramContentOwnedByEntry(item.content, hermesEntry) && !release {
-			return item, false, fmt.Errorf("目标 %s 的受管 drop-in 已被修改", key)
-		}
-		desired := []byte("[Service]\n" + telegramProxySystemdEnvironmentLines(a.cfg))
-		unchanged := !release && hermesEntry != nil && hermesEntry.Phase == telegramPhaseActive && bytes.Equal(item.content, desired) && hermesEntry.ManagedContent == string(desired)
-		if !release && !unchanged && unit.resolution.State == telegramUnitResolved {
-			if err := validateHermesTelegramRestartSafety(target, item.identity); err != nil {
-				return item, false, err
-			}
-		}
+		return item, err
 	}
-	return item, false, nil
+	path, err := a.openClawConfigPath(target.User, item.identity)
+	if err != nil {
+		return item, err
+	}
+	item.content, err = readOpenClawUserConfig(target.User, item.identity, path)
+	if err != nil {
+		return item, err
+	}
+	if err := rejectOpenClawRuntimeConfigSelectors(item.content); err != nil {
+		return item, err
+	}
+	if err := rejectOpenClawAccountProxyOverrides(item.content); err != nil {
+		return item, err
+	}
+	current, present, err := openClawTelegramProxyRawValue(item.content)
+	if err != nil {
+		return item, err
+	}
+	if proxyStateMatchesString(current, present, claw.ManagedValue) ||
+		(claw.Phase == openClawPhasePrepared && proxyStateMatchesString(current, present, claw.PendingManagedValue)) {
+		_, _, err = claw.restoredConfig(item.content)
+	}
+	return item, err
 }
 
 func (a *App) validateTelegramPlan(st *Store, plan *telegramPlan) error {
@@ -409,25 +238,23 @@ func (a *App) validateTelegramPlan(st *Store, plan *telegramPlan) error {
 	if !reflect.DeepEqual(hermes, plan.observed.hermes) || !reflect.DeepEqual(claw, plan.observed.openClaw) {
 		return fmt.Errorf("电报代理 规划后的 ownership journal 已变化")
 	}
-	for index, group := range [][]plannedTelegramTarget{plan.selected, plan.releases, plan.protected} {
-		for _, previous := range group {
-			current, skip, err := a.inspectTelegramPlanTarget(previous.target, plan.observed, index == 1)
-			if err != nil {
+	for _, previous := range plan.releases {
+		current, err := a.inspectTelegramRelease(previous.target, plan.observed)
+		if err != nil {
+			return err
+		}
+		if previous.unit.resolution.Path != "" {
+			if err := validateTelegramUnitResolution(previous.unit.resolution); err != nil {
 				return err
 			}
-			if previous.unit.resolution.Path != "" {
-				if err := validateTelegramUnitResolution(previous.unit.resolution); err != nil {
-					return err
-				}
-			}
-			if skip || !sameTelegramPlannedTarget(current, previous) {
-				return fmt.Errorf("目标 %s 在 Telegram 规划后发生变化", canonicalTelegramTargetName(previous.target))
-			}
+		}
+		if !sameTelegramPlannedTarget(current, previous) {
+			return fmt.Errorf("目标 %s 在 Telegram 规划后发生变化", canonicalTelegramTargetName(previous.target))
 		}
 	}
 	legacyStore := cloneStore(st)
 	legacyStore.RuntimeConfig = plan.observed.legacyRuntime
-	for _, target := range append(slices.Clone(plan.legacyHandoffs), plan.legacyReleases...) {
+	for _, target := range plan.legacyReleases {
 		if err := a.preflightLegacyTelegramTarget(legacyStore, target); err != nil {
 			return err
 		}
@@ -477,15 +304,10 @@ func (a *App) preflightLegacyTelegramTarget(st *Store, target systemdTargetName)
 	if unit.resolution.State != telegramUnitResolved {
 		return validateTelegramAbsentRelease(target, nil)
 	}
-	if unit.resolution.State == telegramUnitResolved {
-		if unit.kind != telegramUnitHermes {
-			return fmt.Errorf("旧 Telegram 目标 %s 不是可安全协调的 Hermes 网关", key)
-		}
-		if err := telegramValidateHermesReleaseTarget(target, nil, path); err != nil {
-			return err
-		}
+	if unit.kind != telegramUnitHermes {
+		return fmt.Errorf("旧 Telegram 目标 %s 不是可安全协调的 Hermes 网关", key)
 	}
-	return nil
+	return telegramValidateHermesReleaseTarget(target, nil, path)
 }
 
 // A missing disk unit does not prove its previously loaded process stopped.
@@ -510,11 +332,11 @@ func validateTelegramAbsentRelease(target systemdTargetName, identity *persisted
 }
 
 func (a *App) restoreTelegramPlan(st *Store, plan *telegramPlan) error {
-	if plan == nil || plan.enabled {
+	if plan == nil {
 		return fmt.Errorf("电报代理 退管缺少明确关闭计划")
 	}
 	if err := a.validateTelegramPlan(st, plan); err != nil {
 		return err
 	}
-	return a.cleanupStaleTelegramOwnership(st, plan, nil)
+	return a.releaseTelegramOwnership(st, plan)
 }

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Real systemd, mirror-only candidate install and v0.11.0 self-update gate.
+"""Real systemd, mirror-only candidate install and previous stable self-update gate.
 
 Requires PROXYSCENE_MIRROR_CONTAINER_TEST=1. The default Debian 13 image is
 pinned by digest and is removed afterward if this run first downloaded it.
 The candidate directory must contain all eleven real release assets. The old
-bundle is bound to the independently reviewed immutable v0.11.0 SHA256; host
+bundle is bound to the independently reviewed immutable baseline SHA256; host
 GitHub API access authenticates its release metadata before containers start.
 Candidate metadata is an explicitly synthetic pre-publication identity, while
 all served candidate bytes are the unmodified build outputs. The two disposable
@@ -32,9 +32,11 @@ _spec = importlib.util.spec_from_file_location("proxyscene_canary_mirror_release
 assert _spec is not None and _spec.loader is not None
 mirror = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mirror)
-BASELINE_TAG = "v0.11.0"
-BASELINE_COMMIT = "3f31f06c19fd40875c1a9738422d6df8b6636906"
-BASELINE_SHA256 = "2301d6fad5db8bf33d10de1ad8aead70e790b8b32cacab94643c0bcb4389a195"
+BASELINE = json.loads((ROOT / "scripts/upgrade-baseline.json").read_text())
+BASELINE_TAG = BASELINE["tag"]
+BASELINE_COMMIT = BASELINE["commit"]
+BASELINE_SHA256 = BASELINE["amd64_bundle_sha256"]
+
 DEFAULT_IMAGE = "debian:13@sha256:fac46bff2e02f51425b6e33b0e1169f55dfb053d83511ca28aa50c09fd5ed7a4"
 
 
@@ -128,7 +130,6 @@ from pathlib import Path
 E=Path('/evidence'); P=Path('/www/wwwroot/dl.ll.cd/proxyscene')
 expected=json.loads(Path('/inputs/identities.json').read_text())
 tag=expected['candidate']['tag']; scenario=Path('/inputs/scenario').read_text()
-candidate_version=tuple(map(int,tag[1:].split('.')))
 checks=[]
 def run(name,args,succeeds=True,trace=False,data=None):
     actual=['strace','-f','-qq','-s','256','-e','trace=connect','-o',str(E/(name+'.trace'))]+args if trace else args
@@ -168,33 +169,6 @@ def preserved(before,after,exact=False):
     for field in ('nodes','subscriptions','default_node_id','scene_nodes','scene_enabled','runtime_config'):
         assert after['state'].get(field)==before['state'].get(field),field
 
-def expected_upgrade_profile(before):
-    # The official v0.11.0 fixture uses default HTTP/SOCKS ports. Pin both
-    # whole templates, allowing only the v0.15.0 loopback rule migration.
-    digest=before['global_profile_sha256']
-    assert digest=='2202153ddc42787cc3a201e6358856baa1d200e4d04fda79220a3c5d23307f90'
-    if candidate_version < (0,15,0):
-        return digest
-    return '9ce5230c816260a4ce90501792503b6eea58ed5680d8f1ad68e1d427cb40fe86'
-
-def expected_upgrade_config(before):
-    # This fixture has exactly one VLESS endpoint. Permit only the known
-    # vnext -> flat settings migration, keeping the full-byte digest check
-    # for the resulting document and every later no-op.
-    raw=Path('/opt/proxyscene/config.json').read_bytes()
-    assert hashlib.sha256(raw).hexdigest()==before['config_sha256']
-    cfg=json.loads(raw)
-    outbound,=cfg['outbounds']
-    assert outbound['tag']=='proxy-global' and outbound['protocol']=='vless'
-    assert set(outbound['settings'])=={'vnext'}
-    endpoint,=outbound['settings']['vnext']
-    assert set(endpoint)=={'address','port','users'}
-    user,=endpoint['users']
-    assert user.keys().isdisjoint({'address','port'})
-    outbound['settings']={'address':endpoint['address'],'port':endpoint['port'],**user}
-    expected_bytes=(json.dumps(cfg,sort_keys=True,indent=2)+'\n').encode()
-    return hashlib.sha256(expected_bytes).hexdigest()
-
 interfaces=subprocess.check_output(['ip','-j','link'],text=True)
 (E/'links.json').write_text(interfaces)
 assert {entry['ifname'] for entry in json.loads(interfaces)}=={'lo'}
@@ -220,7 +194,7 @@ else:
             assert entry.isdir() or entry.isfile()
             assert not entry.name.startswith('/') and '..' not in Path(entry.name).parts
         stream.extractall(directory,filter='data')
-    run('official-v0110-offline-install',['bash',str(directory/'proxyscene_bundle_linux_amd64/install.sh'),'--offline'],trace=True)
+    run('official-baseline-offline-install',['bash',str(directory/'proxyscene_bundle_linux_amd64/install.sh'),'--offline'],trace=True)
     identity('baseline')
     node='vless://11111111-1111-1111-1111-111111111111@127.0.0.1:9?encryption=none&security=none&type=tcp#mirror-canary\n'
     run('add-loopback-node',['/usr/local/bin/proxyscene','node','add','--stdin'],data=node)
@@ -250,11 +224,9 @@ else:
             output=run(name,args,succeeds=False,trace=True)
             assert '另一个' in output or '锁' in output,output
             preserved(before,snapshot(),exact=True)
-    expected_config=expected_upgrade_config(before)
-    expected_profile=expected_upgrade_profile(before)
     run('default-running-self-update',['/usr/local/bin/proxyscene','update','--yes'],trace=True)
     identity('candidate'); after=snapshot()
-    preserved({**before,'config_sha256':expected_config,'global_profile_sha256':expected_profile},after)
+    preserved(before,after)
     (E/'after-update.json').write_text(json.dumps(after,indent=2)+'\n')
     run('updated-current-check',['/usr/local/bin/proxyscene','update','--check'],trace=True)
     run('candidate-node-probe',['/usr/local/bin/proxyscene','node','test'])
@@ -263,9 +235,8 @@ else:
     results=probed['state']['speed_results']; assert len(results)==1,results
     result=results[probed['state']['nodes'][0]['id']]
     failure='节点 HTTPS 代理请求失败或超时（连接、认证或证书验证未通过）'
-    if candidate_version >= (0,15,0):
-        assert result['target']=='Google',result
-        failure='Google '+failure
+    assert result['target']=='Google',result
+    failure='Google '+failure
     assert result['success'] is False and result['error']==failure,result
     (E/'after-node-probe.json').write_text(json.dumps(probed,indent=2)+'\n')
     # A lower stable index must not roll back installed manager or runtime.
@@ -381,13 +352,13 @@ def main():
     assert mirror.version_key(args.candidate_tag) > mirror.version_key(BASELINE_TAG)
     assert re.fullmatch('[0-9a-f]{40}', args.candidate_commit), 'invalid candidate commit'
     baseline_blob = args.baseline_bundle.read_bytes()
-    assert sha(baseline_blob) == BASELINE_SHA256, 'baseline does not match reviewed official v0.11.0 bytes'
+    assert sha(baseline_blob) == BASELINE_SHA256, 'baseline does not match reviewed official release bytes'
     if args.baseline_record:
         baseline_info = mirror._validate_info(mirror._decode_json(args.baseline_record.read_bytes()))
     else:
         baseline_info = mirror.release_info(BASELINE_TAG, os.environ.get('GH_TOKEN') or None)
     assert baseline_info['tag'] == BASELINE_TAG and baseline_info['commit'] == BASELINE_COMMIT
-    assert baseline_info['release_id'] == 399036451
+    assert baseline_info['release_id'] == BASELINE['release_id']
     assert baseline_info['assets']['proxyscene_bundle_linux_amd64.tar.gz']['sha256'] == BASELINE_SHA256
     assert baseline_info['assets']['proxyscene_bundle_linux_amd64.tar.gz']['size'] == len(baseline_blob)
     candidate_assets = {}
